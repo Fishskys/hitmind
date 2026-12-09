@@ -42,7 +42,7 @@ class _Source:
 def _eng():
     e = Engine(str(tempfile.mkdtemp()) + "/d.db")
     e.state_source = _Source()
-    e.consolidate_every_turns = 1  # need >= 2 turns (user messages)
+    e.consolidate_every_turns = 1  # batch size / trigger line = 1 turn (user message)
     e.idle_consolidate_seconds = 0  # idle immediately
     return e
 
@@ -53,17 +53,21 @@ def _old():
 
 def test_note_activity_flags_batch_only_past_threshold():
     e = _eng()
+    e.consolidate_every_turns = 3  # trigger exactly when 3 turns are unprocessed
     e.state_source.add(["一"])
-    assert e.note_activity("s")["data"]["pending"] is False  # 1 msg < 2
+    assert e.note_activity("s")["data"]["pending"] is False  # 1 < 3
     e.state_source.add(["二"])
-    assert e.note_activity("s")["data"]["pending"] is True
+    assert e.note_activity("s")["data"]["pending"] is False  # 2 < 3
+    e.state_source.add(["三"])
+    assert e.note_activity("s")["data"]["pending"] is True   # 3 >= 3
     e.close()
 
 
 def test_threshold_counts_turns_not_rows():
     """A single user turn that fans out into many assistant/tool rows must NOT trip the
     batch threshold — the counter measures real user turns, not transcript rows."""
-    e = _eng()  # threshold = 2 * 1 = 2 turns
+    e = _eng()
+    e.consolidate_every_turns = 2  # batch size / trigger line = 2 turns
     e.state_source.add([("user", "问题一"), ("assistant", "回复"), ("tool", "{}"),
                         ("assistant", "再回复"), ("tool", "{}")])
     # 5 rows but only 1 user turn -> below the 2-turn threshold

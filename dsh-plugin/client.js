@@ -67,7 +67,7 @@ window.__ModuleLoader__.load({
       syncRoles: { label: '自动捕获角色', hint: '哪些说话角色会被自动捕获为记忆。', group: '记忆抽取' },
       syncUserMin: { label: 'user 消息最小长度（字符）', hint: '短于此长度的 user 消息不捕获。', group: '记忆抽取' },
       syncAssistantMin: { label: 'assistant 消息最小长度（字符）', hint: '短于此长度的 assistant 消息不捕获。', group: '记忆抽取' },
-      consolidateEveryTurns: { label: 'chat 批次轮数阈值', hint: '未处理消息数 ≥ 2×此值 时标记待处理批次（闲时抽取）。', group: '记忆抽取' },
+      consolidateEveryTurns: { label: 'chat 批次轮数阈值', hint: '每达到此值对应的真实对话回合数即标记一个待处理批次（闲时抽取）——此值同时是批大小和触发线。', group: '记忆抽取' },
       memoryMaxChars: { label: '单条记忆最大长度（字符）', hint: '每条记忆内容的最大字符数；超出时拆分为多条（0=不限）。', group: '记忆抽取' },
       timeNormalize: { label: '时间归一化（相对→绝对日期）', hint: '写入时把“昨天/下周三”按逻辑时间补成绝对日期；确定性、零 LLM。', group: '记忆抽取' },
       tzHours: { label: '时区（auto 或小时偏移）', hint: 'auto=读系统时区；也可填 8 / 5.5 / 5:30。', group: '记忆抽取' },

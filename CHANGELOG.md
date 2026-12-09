@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **chat 批次触发线 = `consolidate_every_turns`（不再 ×2）**：`consolidate_every_turns` 现在同时是批大小和触发线——未处理的真实 user 回合数达到此值（默认 10）即标记待抽取批次，不再等到 `2×此值`（原默认触发线 20）。默认值仍为 10。同步更新 `settings_spec` 描述、DSH 面板提示、架构文档与相关测试（`engine.note_activity` 阈值改为 `max(1, consolidate_every_turns)`）。
+
 ## [0.2.1] - 2026-11-22
 
 统一、隐私安全的日志系统，并修复导致 chat 批次在网关中长期不产出记忆的两处问题（跨线程读取 + 短消息被过滤）。

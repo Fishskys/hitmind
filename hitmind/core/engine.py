@@ -1018,7 +1018,9 @@ class Engine:
             counter = getattr(self.state_source, "count_turns_after", None)
             unprocessed = counter(session_id, cursor) if callable(counter) \
                 else self.state_source.count_after(session_id, cursor)
-            threshold = 2 * int(self.consolidate_every_turns)
+            # consolidate_every_turns is the batch size AND the trigger line: once that many
+            # turns are unprocessed, flag a batch. (Previously the trigger was 2× this value.)
+            threshold = max(1, int(self.consolidate_every_turns))
             logger.debug("note_activity sid=%s cursor=%s unprocessed=%d threshold=%d pending=%s",
                          session_id, cursor, unprocessed, threshold, unprocessed >= threshold)
             if unprocessed >= threshold:

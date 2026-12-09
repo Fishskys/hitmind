@@ -70,7 +70,7 @@ def test_non_primary_context_skipped():
 
 def test_chat_flags_pending_batch_at_threshold():
     p = _prov(platform="telegram")
-    p._engine.consolidate_every_turns = 1  # need >= 2 messages unprocessed
+    p._engine.consolidate_every_turns = 1  # batch size / trigger line = 1 turn
     p._engine.state_source = _FakeSource(2)
     p.sync_turn("足够长的用户消息内容第一轮", "ok", session_id="s")
     assert p._engine.session_state("s")["pending_batch"] == 1

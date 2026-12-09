@@ -31,7 +31,7 @@ L2 memory     最终记忆（kind ∈ persona/fact/event/procedure），episode_
 ### B. chat 模式 —— 游标批次（busy 打标，闲时抽取）
 ```
 sync_turn（热路径，零 LLM）：note_activity(session)
-   → 有未处理轮次 >= 2*consolidate_every_turns 且未打标 → pending_batch=1；wake 后台线程
+   → 有未处理轮次 >= consolidate_every_turns 且未打标 → pending_batch=1；wake 后台线程
 闲时后台线程醒来 → process_pending：
    对每个 idle 且 pending 的 session → process_chat_batch：
      取 [cursor_id, ...] 的真实对话（去 summary 行）→ 一次 LLM 抽取
@@ -109,4 +109,4 @@ Topic 聚类定稿的拉取式双阈值逻辑见 [05 §3](05-topic-clustering.md
 
 ## 8. 相关参数
 
-`idle_consolidate_seconds`（默认 300，0 关闭闲时整理）、`idle_poll_seconds`（默认 60）、`consolidate_every_turns`（默认 10；chat 批次按**未处理的真实 user 回合数**计，达到 **2×此值（默认 20）** 才标记待抽取——10 是批大小、20 是触发线，留一批余量；回合数经 `sync_roles`/`sync_user_min` 过滤，user 默认门槛 0=不限）、`cluster_min_size`（默认 10，全局 backlog 门槛）、`topic_min_cluster`（默认 2，每簇够格线）、`episode_ttl_days`（默认 90）。详见 [06 §4](06-engineering.md)。
+`idle_consolidate_seconds`（默认 300，0 关闭闲时整理）、`idle_poll_seconds`（默认 60）、`consolidate_every_turns`（默认 10；chat 批次按**未处理的真实 user 回合数**计，达到此值（默认 10）即标记待抽取——此值同时是批大小和触发线；回合数经 `sync_roles`/`sync_user_min` 过滤，user 默认门槛 0=不限）、`cluster_min_size`（默认 10，全局 backlog 门槛）、`topic_min_cluster`（默认 2，每簇够格线）、`episode_ttl_days`（默认 90）。详见 [06 §4](06-engineering.md)。
