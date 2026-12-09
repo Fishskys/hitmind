@@ -144,6 +144,22 @@ class StateDBSource:
         )
         return int(rows[0]["c"]) if rows else 0
 
+    def latest_user_id(self, session_id: str) -> int | None:
+        """Rowid of the newest real (non-empty) ``user`` message for a session, or None.
+
+        Used to baseline a session's chat-batch cursor the FIRST time it is seen in chat
+        mode, so a pre-existing conversation that is switched INTO chat mode is not replayed
+        from the very beginning."""
+        rows = self._rows(
+            "SELECT id FROM messages WHERE session_id=? AND active=1 AND role='user' "
+            "AND TRIM(COALESCE(content,''))<>'' "
+            "AND content NOT LIKE '[CONTEXT COMPACTION%' AND content NOT LIKE '[PRIOR CONTEXT%' "
+            "AND content NOT LIKE '[CONTEXT SUMMARY%' "
+            "ORDER BY id DESC LIMIT 1",
+            [session_id],
+        )
+        return int(rows[0]["id"]) if rows else None
+
     def count_turns_after(self, session_id: str, after_id: int = 0) -> int:
         """How many real *turns* (non-empty ``user`` messages) are newer than ``after_id``.
 

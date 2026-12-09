@@ -181,6 +181,16 @@ class DaemonTurnStore:
             ).fetchone()
         return int(row["c"]) if row else 0
 
+    def latest_user_id(self, session_id: str) -> Optional[int]:
+        """Newest real (non-empty) user message rowid for a session, or None (chat baseline)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id FROM host_messages WHERE session_id=? AND active=1 AND role='user' "
+                "AND TRIM(COALESCE(content,''))<>'' ORDER BY id DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        return int(row["id"]) if row else None
+
     def count_turns_after(self, session_id: str, after_id: int = 0) -> int:
         """Real turns (non-empty ``user`` messages) newer than ``after_id`` — the chat-batch
         threshold unit (matches StateDBSource.count_turns_after)."""

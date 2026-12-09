@@ -1027,6 +1027,25 @@ class Engine:
             logger.debug("note_activity skip: state_source=%s session=%r", self.state_source is not None, session_id)
             return models.ok({"skipped": "no_source"})
         now = _now(self.tz_hours)
+        # First time we see this session in chat mode, baseline the cursor so a PRE-EXISTING
+        # conversation (e.g. one running in work mode, or an old chat) that is switched INTO
+        # chat mode is not replayed from the beginning — only turns AFTER the switch get
+        # batched. No row yet => bootstrap. A genuinely new conversation still works: its only
+        # user message is the latest, so cursor = latest-1 captures exactly that first turn.
+        existing = self.conn.execute(
+            "SELECT 1 FROM sessions WHERE session_id=?", (session_id,)
+        ).fetchone()
+        if existing is None:
+            baseline = 0
+            getter = getattr(self.state_source, "latest_user_id", None)
+            if callable(getter):
+                try:
+                    last_uid = getter(session_id)
+                except Exception:
+                    last_uid = None
+                if last_uid:
+                    baseline = int(last_uid) - 1
+            self._touch_session(session_id, cursor_id=baseline)
         # A new turn: bump the activity clock and RE-OPEN the tail (unseal). Extraction readiness
         # is now derived live from the cursor (full N-turn batches are always runnable; the open
         # tail only after it is sealed by quiet/on_session_end), so there is no per-turn pending
@@ -1058,23 +1077,23 @@ class Engine:
         for r in rows:
             sid = r["session_id"]
             st = self.session_state(sid)
-            src = self.state_source
-            if src is not None:
-                src = self._maybe_daemon_source(sid, st_dir)
+            src = self._session_source(sid, st_dir)
             try:
-                total = int(src.count_turns_after(sid, int(st.get("cursor_id") or 0)))
+                total = int(src.count_turns_after(sid, int(st.get("cursor_id") or 0))) if src is not None else 0
             except Exception:
                 total = 0
-            if total <= 0 and not st.get("committed"):
+            if total <= 0:
+                if st.get("committed"):  # sealed but nothing left -> drop the stale seal
+                    self._touch_session(sid, committed=0, committed_at=None)
                 continue  # nothing pending (avoid per-tick spam on quiet sessions)
             if not self._idle_for(st.get("last_activity"), now, self.idle_consolidate_seconds):
                 deferred += 1
                 continue
             # Seal the open sub-N tail once the session has been quiet for chat_quiet_seconds.
-            if not st.get("committed") and self.chat_quiet_seconds and total < max_turns:
-                if self._idle_for(st.get("last_activity"), now, self.chat_quiet_seconds):
-                    self._touch_session(sid, committed=1, committed_at=_now(self.tz_hours))
-                    sealed += 1
+            if (not st.get("committed") and self.chat_quiet_seconds and total < max_turns
+                    and self._idle_for(st.get("last_activity"), now, self.chat_quiet_seconds)):
+                self._touch_session(sid, committed=1, committed_at=_now(self.tz_hours))
+                sealed += 1
             res = self._drain_session(sid)  # full batches now; the sealed tail too
             if res.get("committed"):
                 done += int(res.get("batches") or 0)
@@ -1082,7 +1101,7 @@ class Engine:
                 sk = res.get("skipped")
                 if sk == "cooldown":
                     cooling += 1
-                elif sk:
+                elif sk and sk != "no_pending":
                     failed += 1
         logger.info("chat_batch pass sessions=%d batches=%d sealed=%d deferred=%d failed=%d cooling=%d",
                     len(rows), done, sealed, deferred, failed, cooling)
@@ -1100,6 +1119,13 @@ class Engine:
             return (now - dt).total_seconds() >= int(seconds)
         except Exception:
             return True
+
+    def _session_source(self, session_id: str, store_dir: str):
+        """Per-session turn source: falls back to a daemon-backed source when the host turns
+        live in the daemon's ``host_messages`` table (DSH path) rather than state.db."""
+        if self.state_source is None:
+            return None
+        return self._maybe_daemon_source(session_id, store_dir)
 
     def _maybe_daemon_source(self, session_id: str, store_dir: str):
         """Return a per-session daemon-backed source when the host turns do not live in
@@ -1242,9 +1268,7 @@ class Engine:
         sealed — the sub-N tail. Used by flush_session (on_session_end) so a real session
         boundary never strands the tail, and so process_pending reuses the same drain loop."""
         st_dir = os.environ.get("HITMIND_STATE_DIR") or os.path.dirname(self.db_path)
-        src = self.state_source
-        if src is not None:
-            src = self._maybe_daemon_source(session_id, st_dir)
+        src = self._session_source(session_id, st_dir)
         max_turns = max(1, int(self.consolidate_every_turns))
         extracted = batches = 0
         while True:
