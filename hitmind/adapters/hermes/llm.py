@@ -98,15 +98,27 @@ class HostClusterLLM:
         self.memory_max_chars = 1024
 
     def _sys(self, base: str) -> str:
-        """Append the configurable per-memory length instruction to an extraction prompt."""
+        """Append the shared memory-extraction requirements to an extraction prompt.
+
+        Always appends the three quality bars every new memory must meet (durable /
+        self-contained / non-redundant), and — only when ``memory_max_chars > 0`` — the
+        configurable per-memory length instruction.
+        """
+        parts = [
+            base,
+            "\n每条新增记忆都必须同时满足以下三点，不满足就不要输出：\n"
+            "1. 在未来仍然有用（值得长期保留，而非一次性的临时信息）；\n"
+            "2. 脱离当前对话依然能够理解（自包含，不依赖对话上下文或模糊指代）；\n"
+            "3. 提供了已有记忆库中没有的信息（不要重复已有记忆已知的内容）。",
+        ]
         n = int(getattr(self, "memory_max_chars", 0) or 0)
         if n > 0:
-            return base + (
+            parts.append(
                 f"\n单条记忆 content 不超过 {n} 个字符；请尽量按照语义单元拆分（一条记忆讲一件事），"
                 f"每条记忆尽可能自包含（独立可读、不依赖其它条的上下文），"
                 f"不要为凑长度而压缩或省略（超过硬上限的部分仍会被截断）。"
             )
-        return base
+        return "".join(parts)
 
     def _structured(self, instructions: str, user_text: str) -> dict | None:
         # Host structured completion (JSON mode); task-routed, else main model.

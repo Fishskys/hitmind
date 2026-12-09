@@ -35,7 +35,24 @@ def test_memory_max_chars_appears_in_llm_prompt():
     assert "1024" in prompt
     assert "语义单元" in prompt and "自包含" in prompt  # beyond cap -> split by semantic unit, self-contained
     h.memory_max_chars = 0
-    assert h._sys("BASE PROMPT") == "BASE PROMPT"  # 0 = off, no hint
+    # cap off only drops the length instruction; the three quality bars always remain
+    assert "1024" not in h._sys("BASE PROMPT") and "个字符" not in h._sys("BASE PROMPT")
+
+
+def test_extraction_prompt_has_three_quality_bars():
+    """Every new memory must be: (1) useful in future, (2) understandable out of context,
+    (3) not already in the store. These bars are appended regardless of the length cap."""
+    h = HostClusterLLM(object())
+    for cap in (1024, 0):
+        h.memory_max_chars = cap
+        p = h._sys("BASE PROMPT")
+        assert p.startswith("BASE PROMPT")
+        assert "在未来仍然有用" in p
+        assert "脱离当前对话依然能够理解" in p
+        assert "已有记忆库中没有的信息" in p
+    # length-cap instruction stays conditional on the cap being > 0
+    h.memory_max_chars = 0
+    assert "个字符" not in h._sys("BASE PROMPT")
 
 
 def _clustered(e, mid, topic, updated_at):

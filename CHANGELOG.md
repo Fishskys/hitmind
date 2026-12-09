@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Changed
+- **抽取提示词新增三条记忆质量硬要求**：`HostClusterLLM._sys()` 为所有记忆抽取提示（chat 对话窗口 `_MSG_SYS`、压缩摘要全量 `_SEG_SYS`、增量 `_DELTA_SYS`）统一追加——每条新增记忆必须同时满足：① 在未来仍然有用；② 脱离当前对话依然能够理解（自包含）；③ 提供已有记忆库中没有的信息（不重复已知）。三条为常开要求（与 `memory_max_chars` 长度指令相互独立）。仅作用于"抽取记忆"提示，不改 topic 聚合与 review 提示。
 - **chat 批次触发线 = `consolidate_every_turns`（不再 ×2）**：`consolidate_every_turns` 现在同时是批大小和触发线——未处理的真实 user 回合数达到此值（默认 10）即标记待抽取批次，不再等到 `2×此值`（原默认触发线 20）。默认值仍为 10。同步更新 `settings_spec` 描述、DSH 面板提示、架构文档与相关测试（`engine.note_activity` 阈值改为 `max(1, consolidate_every_turns)`）。
 
 ## [0.2.1] - 2026-11-22
