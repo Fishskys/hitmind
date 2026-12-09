@@ -64,14 +64,17 @@ def test_non_primary_context_skipped():
     p = _prov(platform="telegram", agent_context="cron")
     p._engine.state_source = _FakeSource(100)
     p.sync_turn("这是一句足够长的用户消息内容", "ok", session_id="s")
-    assert p._engine.session_state("s")["pending_batch"] == 0
+    # a skipped context never bumps activity
+    assert p._engine.session_state("s").get("last_activity") is None
     p.shutdown()
 
 
-def test_chat_flags_pending_batch_at_threshold():
+def test_chat_sync_turn_bumps_activity_and_reopens_tail():
     p = _prov(platform="telegram")
-    p._engine.consolidate_every_turns = 1  # batch size / trigger line = 1 turn
+    p._engine.consolidate_every_turns = 1
     p._engine.state_source = _FakeSource(2)
     p.sync_turn("足够长的用户消息内容第一轮", "ok", session_id="s")
-    assert p._engine.session_state("s")["pending_batch"] == 1
+    st = p._engine.session_state("s")
+    assert st.get("last_activity") is not None   # activity clock bumped (idle runner will act)
+    assert st.get("committed") == 0               # tail left open for more turns
     p.shutdown()

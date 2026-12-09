@@ -95,6 +95,45 @@ class StateDBSource:
         )
         return out
 
+    def rows_after_turn_batch(self, session_id: str, after_id: int = 0, max_turns: int = 10,
+                              page: int = 500) -> list[dict]:
+        """Real conversation rows forming the next batch of AT MOST ``max_turns`` user
+        turns, starting after rowid ``after_id`` — a turn-boundary batch window.
+
+        Paged (``page`` rows at a time) so a heavy turn that fans out into hundreds of
+        assistant/tool rows is never truncated by a fixed row cap (the old ``limit=400``):
+        we keep reading until we have ``max_turns`` user turns or hit the end. A ``user``
+        row that would START the (``max_turns``+1)-th turn is EXCLUDED, so the batch cuts
+        on a turn boundary — that turn's assistant/tool rows are left for the next batch.
+        """
+        out: list[dict] = []
+        turns = 0
+        cursor = int(after_id)
+        while True:
+            rows = self._rows(
+                "SELECT id, role, content, timestamp FROM messages "
+                "WHERE session_id=? AND id>? AND active=1 "
+                "AND content NOT LIKE '[CONTEXT COMPACTION%' AND content NOT LIKE '[PRIOR CONTEXT%' "
+                "AND content NOT LIKE '[CONTEXT SUMMARY%' "
+                "ORDER BY id LIMIT ?",
+                [session_id, cursor, page],
+            )
+            if not rows:
+                break
+            stop = False
+            for r in rows:
+                is_user = (r.get("role") == "user") and (r.get("content") or "").strip()
+                if is_user:
+                    if turns >= max_turns:
+                        stop = True
+                        break
+                    turns += 1
+                out.append(r)
+            if stop or len(rows) < page:
+                break
+            cursor = int(rows[-1]["id"])
+        return out
+
     def count_after(self, session_id: str, after_id: int = 0) -> int:
         """How many real (non-summary) messages are newer than ``after_id``."""
         rows = self._rows(

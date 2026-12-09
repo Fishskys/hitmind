@@ -24,6 +24,7 @@ from .vec import pack_vec
 logger = get_logger(CORE)
 
 _B32 = "0123456789abcdefghjkmnpqrstvwxyz"
+_UNSET = object()  # sentinel for _touch_session: "leave unchanged" (explicit None clears a column)
 
 DEFAULT_KIND_IMPORTANCE = {"persona": 1.0, "fact": 1.0, "event": 1.0, "procedure": 1.0}
 
@@ -126,6 +127,7 @@ class Engine:
                  episode_ttl_days: int | None = None,
                  idle_consolidate_seconds: int | None = None,
                  chat_cooldown_seconds: int | None = None,
+                 chat_quiet_seconds: int | None = None,
                  cluster_cos_floor: float | None = None,
                  cluster_scan_window: int | None = None,
                  topic_max_members: int | None = None,
@@ -203,6 +205,11 @@ class Engine:
         # chat-batch cooldown after too many consecutive extraction failures: keep the
         # cursor (LOSE NOTHING) and retry after this many seconds (default 20 min).
         self.chat_cooldown_seconds = _cfg(chat_cooldown_seconds, "HITMIND_CHAT_COOLDOWN_SECONDS", 1200)
+        # quiet window (seconds): a session with no new message for this long seals its open
+        # tail (< consolidate_every_turns turns) into a fixed batch. Long conversations also
+        # seal their full N-turn batches as they accumulate; nothing runs mid-conversation
+        # until the session is idle for idle_consolidate_seconds. 0 disables quiet-sealing.
+        self.chat_quiet_seconds = _cfg(chat_quiet_seconds, "HITMIND_CHAT_QUIET_SECONDS", 3600)
         # ---- clustering knobs (were topic.py constants; now configurable; None -> env -> constant)
         def _cfg_or(explicit, env_key, default):
             if explicit is not None:
@@ -973,27 +980,38 @@ class Engine:
         if row:
             return dict(row)
         return {"session_id": session_id, "cursor_id": 0, "last_activity": None,
-                "pending_batch": 0, "batch_start": 0, "fails": 0, "updated_at": None}
+                "pending_batch": 0, "batch_start": 0, "fails": 0,
+                "committed": 0, "committed_at": None, "updated_at": None}
 
-    def _touch_session(self, session_id: str, *, last_activity: str | None = None,
-                       pending_batch: int | None = None, batch_start: int | None = None,
-                       cursor_id: int | None = None, fails: int | None = None) -> None:
+    def _touch_session(self, session_id: str, *, last_activity=_UNSET,
+                       pending_batch=_UNSET, batch_start=_UNSET,
+                       cursor_id=_UNSET, fails=_UNSET,
+                       committed=_UNSET, committed_at=_UNSET) -> None:
+        # NB: explicit None means "set NULL"; the `_UNSET` sentinel means "leave unchanged".
         now = _now(self.tz_hours)
         cur = self.session_state(session_id)
+
+        def _pick(val, col):
+            if val is _UNSET:
+                return cur.get(col)
+            return val
         with write_tx(self.conn) as c:
             c.execute(
                 "INSERT INTO sessions(session_id, cursor_id, last_activity, pending_batch, "
-                "batch_start, fails, updated_at) VALUES(?,?,?,?,?,?,?) "
+                "batch_start, fails, committed, committed_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(session_id) DO UPDATE SET "
                 "cursor_id=excluded.cursor_id, last_activity=excluded.last_activity, "
                 "pending_batch=excluded.pending_batch, batch_start=excluded.batch_start, "
-                "fails=excluded.fails, updated_at=excluded.updated_at",
+                "fails=excluded.fails, committed=excluded.committed, "
+                "committed_at=excluded.committed_at, updated_at=excluded.updated_at",
                 (session_id,
-                 cur["cursor_id"] if cursor_id is None else cursor_id,
-                 cur["last_activity"] if last_activity is None else last_activity,
-                 cur["pending_batch"] if pending_batch is None else pending_batch,
-                 cur["batch_start"] if batch_start is None else batch_start,
-                 cur["fails"] if fails is None else fails,
+                 _pick(cursor_id, "cursor_id"),
+                 _pick(last_activity, "last_activity"),
+                 _pick(pending_batch, "pending_batch"),
+                 _pick(batch_start, "batch_start"),
+                 _pick(fails, "fails"),
+                 _pick(committed, "committed"),
+                 _pick(committed_at, "committed_at"),
                  now),
             )
 
@@ -1008,69 +1026,104 @@ class Engine:
         if self.state_source is None or not session_id:
             logger.debug("note_activity skip: state_source=%s session=%r", self.state_source is not None, session_id)
             return models.ok({"skipped": "no_source"})
-        st = self.session_state(session_id)
         now = _now(self.tz_hours)
-        if not st.get("pending_batch"):
-            cursor = int(st.get("cursor_id") or 0)
-            # Threshold is in TURNS (user messages), not raw transcript rows: a single turn
-            # fans out into many assistant/tool rows, so counting rows flags a batch after ~1
-            # turn. Prefer count_turns_after; fall back to count_after for custom/legacy sources.
-            counter = getattr(self.state_source, "count_turns_after", None)
-            unprocessed = counter(session_id, cursor) if callable(counter) \
-                else self.state_source.count_after(session_id, cursor)
-            # consolidate_every_turns is the batch size AND the trigger line: once that many
-            # turns are unprocessed, flag a batch. (Previously the trigger was 2× this value.)
-            threshold = max(1, int(self.consolidate_every_turns))
-            logger.debug("note_activity sid=%s cursor=%s unprocessed=%d threshold=%d pending=%s",
-                         session_id, cursor, unprocessed, threshold, unprocessed >= threshold)
-            if unprocessed >= threshold:
-                self._touch_session(session_id, last_activity=now, pending_batch=1,
-                                    batch_start=cursor)
-                logger.info("chat batch due sid=%s unprocessed=%d threshold=%d cursor=%s",
-                            session_id, unprocessed, threshold, cursor)
-                return models.ok({"pending": True, "unprocessed": unprocessed})
-        self._touch_session(session_id, last_activity=now)
-        pending = bool(self.session_state(session_id).get("pending_batch"))
-        # surface the review backlog so the runner also runs the review task when due
+        # A new turn: bump the activity clock and RE-OPEN the tail (unseal). Extraction readiness
+        # is now derived live from the cursor (full N-turn batches are always runnable; the open
+        # tail only after it is sealed by quiet/on_session_end), so there is no per-turn pending
+        # flag to set here — the idle runner decides what to run. This is what lets short
+        # conversations still get captured (the tail is sealed after chat_quiet_seconds).
+        self._touch_session(session_id, last_activity=now, committed=0, committed_at=None)
         review_due = self._review_backlog() > self.review_trigger_min
-        return models.ok({"pending": pending, "review_due": review_due})
+        return models.ok({"dirty": True, "review_due": review_due})
 
     @_locked
     def process_pending(self) -> dict:
         """Idle-time handler for chat batches (called by the runner).
 
-        For each session with ``pending_batch=1`` read the cursor window and extract
-        memories via the host LLM. Cursor semantics guarantee no-gap/no-dup:
-          - extraction SUCCESS (even 0 memories) -> commit cursor to last msg, clear pending;
-          - extraction FAILURE / no-LLM -> keep cursor, leave pending, bump fails (retry).
-        A still-busy session (recent activity) is deferred to the next idle window.
+        Readiness is DERIVED live from ``cursor_id`` — no per-turn pending flag, so any number
+        of accumulated full batches is represented (the "multiple sealed batches" case):
+          * a full batch (>= consolidate_every_turns unprocessed user turns) is always runnable;
+          * the open tail (< that many) is runnable only once SEALED (quiet window elapsed or
+            on_session_end set ``committed``).
+        Cursor semantics guarantee no-gap/no-dup: SUCCESS (even 0 memories) advances the cursor;
+        FAILURE / no-LLM keeps the cursor, bumps ``fails`` (bounded by cooldown). A still-busy
+        session (recent activity) is deferred to the next idle window. Each pass drains a session's
+        whole queue (all full batches + the sealed tail) in one go.
         """
-        rows = self.conn.execute(
-            "SELECT session_id FROM sessions WHERE pending_batch=1"
-        ).fetchall()
-        done, deferred, failed, cooling = 0, 0, 0, 0
+        rows = self.conn.execute("SELECT session_id FROM sessions").fetchall()
+        st_dir = os.environ.get("HITMIND_STATE_DIR") or os.path.dirname(self.db_path)
+        now = lifecycle_mod.now_tz(self.tz_hours)
+        max_turns = max(1, int(self.consolidate_every_turns))
+        done = failed = cooling = deferred = sealed = 0
         for r in rows:
             sid = r["session_id"]
             st = self.session_state(sid)
-            if not self._is_idle(st.get("last_activity")):
+            src = self.state_source
+            if src is not None:
+                src = self._maybe_daemon_source(sid, st_dir)
+            try:
+                total = int(src.count_turns_after(sid, int(st.get("cursor_id") or 0)))
+            except Exception:
+                total = 0
+            if total <= 0 and not st.get("committed"):
+                continue  # nothing pending (avoid per-tick spam on quiet sessions)
+            if not self._idle_for(st.get("last_activity"), now, self.idle_consolidate_seconds):
                 deferred += 1
                 continue
-            res = self.process_chat_batch(sid)
-            data = res.get("data") or {}
-            if data.get("committed"):
-                done += 1
-            elif data.get("skipped") == "cooldown":
-                cooling += 1
-            elif data.get("skipped") in ("no_llm", "llm_failed", "empty"):
-                if data.get("skipped") != "empty":
-                    failed += 1
+            # Seal the open sub-N tail once the session has been quiet for chat_quiet_seconds.
+            if not st.get("committed") and self.chat_quiet_seconds and total < max_turns:
+                if self._idle_for(st.get("last_activity"), now, self.chat_quiet_seconds):
+                    self._touch_session(sid, committed=1, committed_at=_now(self.tz_hours))
+                    sealed += 1
+            res = self._drain_session(sid)  # full batches now; the sealed tail too
+            if res.get("committed"):
+                done += int(res.get("batches") or 0)
             else:
-                deferred += 1
-        if rows:  # only log when there was actually a batch to consider (avoid idle spam)
-            logger.info("chat_batch pass sessions=%d committed=%d deferred=%d failed=%d cooling=%d",
-                        len(rows), done, deferred, failed, cooling)
-        return models.ok({"committed": done, "deferred": deferred, "failed": failed,
-                          "cooling": cooling, "sessions": len(rows)})
+                sk = res.get("skipped")
+                if sk == "cooldown":
+                    cooling += 1
+                elif sk:
+                    failed += 1
+        logger.info("chat_batch pass sessions=%d batches=%d sealed=%d deferred=%d failed=%d cooling=%d",
+                    len(rows), done, sealed, deferred, failed, cooling)
+        return models.ok({"batches": done, "sealed": sealed, "deferred": deferred,
+                          "failed": failed, "cooling": cooling, "sessions": len(rows)})
+
+    def _idle_for(self, last_activity: str | None, now, seconds: int) -> bool:
+        """True when ``last_activity`` is at least ``seconds`` old (None/parse-fail => idle)."""
+        if not last_activity:
+            return True
+        try:
+            dt = datetime.fromisoformat(str(last_activity).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return (now - dt).total_seconds() >= int(seconds)
+        except Exception:
+            return True
+
+    def _maybe_daemon_source(self, session_id: str, store_dir: str):
+        """Return a per-session daemon-backed source when the host turns do not live in
+        state.db but in the daemon's own ``host_messages`` table (DSH path). Without this the
+        idle worker (a separate Engine) would see count 0 for those sessions. Best-effort:
+        any failure falls back to ``self.state_source``."""
+        try:
+            import sqlite3
+            path = os.path.join(store_dir, "hitmind.db")
+            if not os.path.exists(path):
+                return self.state_source
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
+                n = conn.execute("SELECT COUNT(*) c FROM host_messages WHERE session_id=?",
+                                 (session_id,)).fetchone()["c"]
+            finally:
+                conn.close()
+            if not n:
+                return self.state_source
+            from ..daemon import DaemonTurnStore
+            return DaemonTurnStore(path)
+        except Exception:
+            return self.state_source
 
     @_locked
     def process_chat_batch(self, session_id: str) -> dict:
@@ -1086,12 +1139,20 @@ class Engine:
             return models.ok({"skipped": "cooldown", "committed": False,
                               "cooldown_until": int(st.get("batch_start") or 0)})
         cursor = int(st.get("cursor_id") or 0)
-        msgs = self.state_source.rows_after(session_id, cursor, limit=400)
+        # Turn-boundary batch: at most `consolidate_every_turns` user turns, read in pages so a
+        # heavy assistant/tool fan-out is never truncated by a fixed row cap (the old 400-line
+        # window). Prefer the paged reader; fall back to a plain read for custom/legacy sources.
+        reader = getattr(self.state_source, "rows_after_turn_batch", None)
+        if callable(reader):
+            msgs = reader(session_id, cursor, max_turns=max(1, int(self.consolidate_every_turns)))
+        else:
+            msgs = self.state_source.rows_after(session_id, cursor, limit=400)
         nonempty = [m for m in msgs if (m.get("content") or "").strip()]
         if not nonempty:
             logger.info("chat_batch skip sid=%s reason=empty cursor=%s rows=%d",
                         session_id, cursor, len(msgs))
-            self._touch_session(session_id, pending_batch=0)
+            # nothing left to drain after this batch -> the tail, if it was sealed, is consumed
+            self._touch_session(session_id, committed=0, committed_at=None)
             return models.ok({"skipped": "empty", "committed": True})
         msgs = nonempty
         last_id = int(msgs[-1]["id"])
@@ -1125,10 +1186,21 @@ class Engine:
             self.remember(content, kind, title=(mem.get("title") or None),
                           source="consolidate", episode_id=ep["id"])
             created += 1
-        # SUCCESS (even 0 memories): commit cursor, clear pending, reset fails
-        self._touch_session(session_id, cursor_id=last_id, pending_batch=0, fails=0)
-        logger.info("chat_batch committed session=%s range=[%d,%d] memories=%d",
-                    session_id, first_id, last_id, created)
+        # SUCCESS (even 0 memories): advance the no-gap cursor and reset retry count. If that
+        # drained the session (no unprocessed turns remain), clear the seal too — the tail
+        # (if any) is now consumed, so a later empty pass won't keep re-sealing it.
+        self._touch_session(session_id, cursor_id=last_id, fails=0)
+        remaining = 0
+        try:
+            counter = getattr(self.state_source, "count_turns_after", None)
+            if callable(counter):
+                remaining = int(counter(session_id, last_id))
+        except Exception:
+            remaining = 0
+        if remaining <= 0:
+            self._touch_session(session_id, committed=0, committed_at=None)
+        logger.info("chat_batch committed session=%s range=[%d,%d] memories=%d remaining=%d",
+                    session_id, first_id, last_id, created, remaining)
         return models.ok({"committed": True, "memories": created, "episode_id": ep["id"],
                           "cursor_id": last_id, "range": [first_id, last_id]})
 
@@ -1137,14 +1209,14 @@ class Engine:
 
         Crucially we NEVER advance the cursor here (that would drop messages). The window
         + cursor are kept intact; we only stop hammering the LLM: set a cooldown deadline
-        (epoch seconds in ``batch_start``), keep ``pending_batch=1``, reset the retry
-        count so that after the cooldown a full set of fresh attempts is allowed.
-        Returns an envelope when it just failed (still retrying), or the cooldown one.
+        (epoch seconds in ``batch_start``) and reset the retry count so that after the
+        cooldown a full set of fresh attempts is allowed. Returns an envelope when it just
+        failed (still retrying), or the cooldown one.
         """
         fails = int(st.get("fails") or 0) + 1
         if fails >= topic_mod.CHAT_BATCH_MAX_FAILS:
             until = int(time.time()) + max(0, self.chat_cooldown_seconds)
-            self._touch_session(session_id, batch_start=until, pending_batch=1, fails=0)
+            self._touch_session(session_id, batch_start=until, fails=0)
             return models.ok({"skipped": "cooldown", "committed": False,
                               "reason": reason, "cooldown_until": until, "fails": fails})
         self._touch_session(session_id, fails=fails)
@@ -1164,6 +1236,34 @@ class Engine:
             return (lifecycle_mod.now_tz(self.tz_hours) - dt).total_seconds() >= self.idle_consolidate_seconds
         except Exception:
             return True
+
+    def _drain_session(self, session_id: str) -> dict:
+        """Drain a session's queue now (ignore idle): all full N-turn batches, then — only if
+        sealed — the sub-N tail. Used by flush_session (on_session_end) so a real session
+        boundary never strands the tail, and so process_pending reuses the same drain loop."""
+        st_dir = os.environ.get("HITMIND_STATE_DIR") or os.path.dirname(self.db_path)
+        src = self.state_source
+        if src is not None:
+            src = self._maybe_daemon_source(session_id, st_dir)
+        max_turns = max(1, int(self.consolidate_every_turns))
+        extracted = batches = 0
+        while True:
+            st = self.session_state(session_id)
+            try:
+                total = int(src.count_turns_after(session_id, int(st.get("cursor_id") or 0))) if src is not None else 0
+            except Exception:
+                total = 0
+            if total <= 0:
+                break
+            if total < max_turns and not st.get("committed"):
+                break  # open tail -> not sealed, leave it
+            data = self.process_chat_batch(session_id).get("data") or {}
+            if not data.get("committed"):
+                return {"committed": False, "batches": batches, "memories": extracted,
+                        "skipped": data.get("skipped")}
+            batches += 1
+            extracted += int(data.get("memories") or 0)
+        return {"committed": True, "batches": batches, "memories": extracted}
 
     @_locked
     def run_pending_pass(self, task: str | None = None) -> dict:
@@ -1187,12 +1287,23 @@ class Engine:
 
     @_locked
     def flush_session(self, session_id: str) -> dict:
-        """On a real session boundary: process a pending chat batch even if not idle
-        (so a conversation's tail is never stranded). No-op if nothing is pending."""
+        """On a real session boundary (on_session_end): SEAL the tail and drain the queue NOW,
+        ignoring the idle gate, so a conversation's tail is never stranded. Extracts all full
+        N-turn batches plus the sub-N tail. No-op if there is nothing unprocessed."""
         st = self.session_state(session_id)
-        if st.get("pending_batch"):
-            return self.process_chat_batch(session_id)
-        return models.ok({"skipped": "no_pending"})
+        cursor = int(st.get("cursor_id") or 0)
+        try:
+            counter = getattr(self.state_source, "count_turns_after", None)
+            pending = int(counter(session_id, cursor)) if callable(counter) else 0
+        except Exception:
+            pending = 0
+        if pending <= 0 and not st.get("committed"):
+            return models.ok({"skipped": "no_pending"})
+        # a real boundary = nothing more is coming: seal the tail, then drain everything
+        self._touch_session(session_id, committed=1, committed_at=_now(self.tz_hours))
+        res = self._drain_session(session_id)
+        res["session_id"] = session_id
+        return models.ok(res)
 
     # -- ③ update (versioned) ----------------------------------------------
     @_locked

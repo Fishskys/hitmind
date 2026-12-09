@@ -141,6 +141,38 @@ class DaemonTurnStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def rows_after_turn_batch(self, session_id: str, after_id: int = 0, max_turns: int = 10,
+                              page: int = 500) -> list[dict]:
+        """Next turn-boundary batch of at most ``max_turns`` user turns (paged, so a heavy
+        assistant/tool fan-out is never truncated by a row cap). Mirrors
+        ``StateDBSource.rows_after_turn_batch``."""
+        out: list[dict] = []
+        turns = 0
+        cursor = int(after_id)
+        with self._lock:
+            while True:
+                rows = self._conn.execute(
+                    "SELECT id, role, content FROM host_messages "
+                    "WHERE session_id=? AND id>? AND active=1 ORDER BY id LIMIT ?",
+                    (session_id, cursor, page),
+                ).fetchall()
+                if not rows:
+                    break
+                stop = False
+                for r in rows:
+                    d = dict(r)
+                    is_user = (d.get("role") == "user") and (d.get("content") or "").strip()
+                    if is_user:
+                        if turns >= max_turns:
+                            stop = True
+                            break
+                        turns += 1
+                    out.append(d)
+                if stop or len(rows) < page:
+                    break
+                cursor = int(rows[-1]["id"])
+        return out
+
     def count_after(self, session_id: str, after_id: int = 0) -> int:
         with self._lock:
             row = self._conn.execute(

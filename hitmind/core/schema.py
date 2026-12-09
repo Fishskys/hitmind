@@ -84,11 +84,13 @@ CREATE TABLE IF NOT EXISTS meta (
 -- without new columns. Cursor-based => no gap, no double-process.
 CREATE TABLE IF NOT EXISTS sessions (
     session_id    TEXT PRIMARY KEY,
-    cursor_id     INTEGER NOT NULL DEFAULT 0,  -- last processed state.db message rowid
-    last_activity TEXT,                        -- ISO; idle detection
-    pending_batch INTEGER NOT NULL DEFAULT 0,  -- 1 when a chat batch is due/pending
-    batch_start   INTEGER NOT NULL DEFAULT 0,  -- window start snapshot (for logging/debug)
+    cursor_id     INTEGER NOT NULL DEFAULT 0,  -- last processed state.db message rowid (no-gap watermark)
+    last_activity TEXT,                        -- ISO; idle detection (quiet-window timer)
+    pending_batch INTEGER NOT NULL DEFAULT 0,  -- DEPRECATED (kept for backward compat; unused)
+    batch_start   INTEGER NOT NULL DEFAULT 0,  -- cooldown deadline snapshot (epoch secs) / debug
     fails         INTEGER NOT NULL DEFAULT 0,  -- consecutive extraction failures
+    committed     INTEGER NOT NULL DEFAULT 0,  -- 1 => the open tail was sealed (quiet/on_session_end)
+    committed_at  TEXT,                        -- ISO; when the tail was sealed
     updated_at    TEXT NOT NULL
 );
 
@@ -133,6 +135,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
     # Additive, idempotent columns (safe on an existing DB that holds live data, and a
     # no-op on a fresh DB because CREATE above already includes them).
     _add_column(conn, "memories", "normalized_text", "TEXT")
+    _add_column(conn, "sessions", "committed", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "sessions", "committed_at", "TEXT")
     # -- NO backward-compat migrations: this is an early-stage design; DBs created
     #    before the current schema are simply recreated (the CREATE above is authoritative).
     conn.execute(
