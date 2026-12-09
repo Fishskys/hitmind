@@ -28,31 +28,36 @@ L2 memory     最终记忆（kind ∈ persona/fact/event/procedure），episode_
 `post_compaction` 钩子 → 读该 session 最新累积摘要 `S_new` → upsert episode（revision+1，summary 原位替换）→ LLM：`prev=None` 全抽 / `prev=S_old` 只抽增量 → 写 memories（挂 `episode_id`）。
 > 为什么 delta：宿主摘要是**累积 + 预算内滚动**（有损），整体重抽会重复；比"这次 vs 上次"只抽增量。
 
-### B. chat 模式 —— 游标批次（busy 打标，闲时抽取）
+### B. chat 模式 —— 游标 + 静默封口（满批随时抽、尾巴静默后封口抽）
 ```
 sync_turn（热路径，零 LLM）：note_activity(session)
-   → 有未处理轮次 >= consolidate_every_turns 且未打标 → pending_batch=1；wake 后台线程
-闲时后台线程醒来 → process_pending：
-   对每个 idle 且 pending 的 session → process_chat_batch：
-     取 [cursor_id, ...] 的真实对话（去 summary 行）→ 一次 LLM 抽取
-       成功（含 0 条）→ add_episode(window) + remember×k → 提交游标=最后一条id，清 pending，fails=0
-       失败/无LLM     → 保留游标+pending，fails+1（下次重试）
+   → 仅刷 last_activity + 重开尾巴(committed=0)；不置任何 pending 标志
+后台派生（按 cursor 实时计算，无需每轮记账）：
+   · 满批：未处理真实 user 回合 >= consolidate_every_turns → 一个固定批次（随时可抽）
+   · 尾巴：不足一批 → 仅当“已封口”才可抽（封口条件见下）
+闲时后台线程醒来 → process_pending（仅 when now-last_activity >= idle_consolidate_seconds）：
+   · 若未封口且未处理 < 一批 且 静默 >= chat_quiet_seconds → 封口(committed=1)
+   · 逐批排空：process_chat_batch 取“从 cursor 起、回合边界 ≤N 个 user 回合”的窗口 → 一次 LLM
+       成功（含 0 条）→ add_episode(window) + remember×k → 推进 cursor；排空且尾巴已消费则清封口
+       失败/无LLM     → 保留 cursor，fails+1（冷却后重试）
+on_session_end → flush_session：立即封口 + 就地排空（不留尾巴）
 ```
-- **繁忙只打标、不抽取**：达阈值即 `pending_batch=1`，实际 LLM 在闲时跑。
-- **不遗漏**：游标只进不退；成功才推进；`on_session_end` 兜底 flush 尾巴；`rows_after` 用稳定 `id` 作锚。
+- **多批封存无单标志**：满 N 轮的批次随对话推进、可累积任意多个（cursor 之后都是待抽的满批）；用 `cursor_id + committed/committed_at` 表示，不再依赖单一 `pending_batch`。
+- **短会话也能进记忆**：不足一批的尾巴在静默满 `chat_quiet_seconds`（默认 3600s）后自动封口抽取——这是相对旧模型的**关键变化**。
+- **不遗漏**：游标只进不退；成功才推进；`on_session_end` 立即封口+排空兜底；读取用稳定 `id` 作锚并按**回合边界**分页读取（不再有固定 400 行上限，重工具扇出不被截断）。
 - **不重复**：游标之后才处理 + 成功才前进 + `remember` 写闸门去重 + `add_episode` 一 session 一行。
-- **失败重试**：抽取失败 → 不动游标，`fails+1`；下次 idle 再来。
+- **一次 LLM = 一个批次**：单批 = 一段回合边界窗口；topic/review 则每簇/每对候选各一次（见 #3）。
 - **空闲判定**：`now - last_activity >= idle_consolidate_seconds`（默认 300s；0=关闭闲时整理）。
 
 ## 3. 闲时可扩展任务（适配器侧轮询线程）
 
 宿主**没有** idle/定时钩子（钩子均为事件驱动）。HitMind 在**适配器侧**自建一个 daemon 轮询线程：每 `idle_poll_seconds`（默认 60）或 `wake()` 时调 `Engine.run_pending_pass()`。
 
-- **可扩展**：任务用 `register_pending_task(name, fn)` 注册，`run_pending_pass` 逐个跑、单个异常不影响其它。当前两个：`chat_batch`（`process_pending`）、`topic`（`run_topic_task`）。
+- **可扩展**：任务用 `register_pending_task(name, fn)` 注册，`run_pending_pass` 逐个跑、单个异常不影响其它。当前三个：`chat_batch`（`process_pending`）、`topic`（`run_topic_task`）、`review`（`run_review_task`）。
 - **串行/单飞**：进程级 `_PASS_LOCK` 保证同一时刻只有一个 pass。
 - **不碰热路径**：线程独立、daemon、随 `shutdown()` 停止。
 
-Topic 聚类定稿的拉取式双阈值逻辑见 [05 §3](05-topic-clustering.md)。
+Topic 聚类定稿的拉取式双阈值逻辑见 [05 #3](05-topic-clustering.md)。
 
 ## 4. `episodes` 表（一 session 一行）
 
@@ -76,11 +81,12 @@ Topic 聚类定稿的拉取式双阈值逻辑见 [05 §3](05-topic-clustering.md
 | 字段 | 说明 |
 |---|---|
 | `session_id` PK | 会话 |
-| `cursor_id` | 已处理到的 state.db 消息 rowid（只进不退；成功才推进） |
-| `last_activity` | 最近活动时间（ISO），用于 idle 判定 |
-| `pending_batch` | 1=有一个待处理 chat 批次 |
-| `batch_start` | 批次起点快照（调试/日志） |
-| `fails` | 连续抽取失败次数（观察用，不设死限） |
+| `cursor_id` | 已处理到的 state.db 消息 rowid（只进不退；成功才推进；水位线） |
+| `last_activity` | 最近活动时间（ISO）；驱动 idle 与静默封口两个计时 |
+| `committed` / `committed_at` | 尾巴是否已封口（1=已封口）/ 封口时刻；封口后不足一批的尾巴才可抽 |
+| `pending_batch` | **已废弃**（保留列、不再使用；就绪状态改由 cursor 派生） |
+| `batch_start` | 冷却截止（epoch 秒）/ 调试 |
+| `fails` | 连续抽取失败次数（达上限进 cooldown） |
 | `updated_at` | 行更新时间 |
 
 ## 6. `topic_tasks` 表（topic 定稿的"已处理"记录）
@@ -109,4 +115,4 @@ Topic 聚类定稿的拉取式双阈值逻辑见 [05 §3](05-topic-clustering.md
 
 ## 8. 相关参数
 
-`idle_consolidate_seconds`（默认 300，0 关闭闲时整理）、`idle_poll_seconds`（默认 60）、`consolidate_every_turns`（默认 10；chat 批次按**未处理的真实 user 回合数**计，达到此值（默认 10）即标记待抽取——此值同时是批大小和触发线；回合数经 `sync_roles`/`sync_user_min` 过滤，user 默认门槛 0=不限）、`cluster_min_size`（默认 10，全局 backlog 门槛）、`topic_min_cluster`（默认 2，每簇够格线）、`episode_ttl_days`（默认 90）。详见 [06 §4](06-engineering.md)。
+`idle_consolidate_seconds`（默认 300，0 关闭闲时整理）、`idle_poll_seconds`（默认 60）、`chat_quiet_seconds`（默认 3600，静默封口：会话静默满此值后把不足一批的尾巴封口抽取，0=关闭）、`consolidate_every_turns`（默认 10；chat **单批回合数**——每个固定批次包含的真实 user 回合数上限，满此数切一批=一次 LLM，不足一批的尾巴靠 `chat_quiet_seconds` 封口；回合数经 `sync_roles`/`sync_user_min` 过滤，user 默认门槛 0=不限）、`cluster_min_size`（默认 10，全局 backlog 门槛）、`topic_min_cluster`（默认 2，每簇够格线）、`episode_ttl_days`（默认 90）。详见 [06 #4](06-engineering.md)。

@@ -31,7 +31,7 @@
 原始逐条写入，**跳过写闸门**（用于基准/原始语料/逐轮捕获）；`skip_if_duplicate=true` 时同 scope 精确重复返回既有 id（Core 级去重）。`importance` 未给则取该 kind 默认重要性。
 
 **② `remember(content, kind, *, title?, tags?, scope="shared", importance=None, source="manual", valid_from?, valid_until?, episode_id?) -> {action, id, root_id, version, status, conflict_of?, warning?}`**
-先跑写闸门（[01 §5](01-core-data-model.md)）。`action ∈ {created, duplicate, inactive}`：
+先跑写闸门（[01 #5](01-core-data-model.md)）。`action ∈ {created, duplicate, inactive}`：
 - `created`：`status=active` 新行；
 - `duplicate`：不新建，返回命中的既有 `id`；
 - `inactive`：判为近重复（≥0.82）或冲突——不立即版本化，新条存 `status=inactive` + `conflict_of`，交闲时 `run_review_task` 判定是否以旧条 `root_id` 生成新版本。
@@ -83,7 +83,7 @@
 
 - 工具集默认 9 个（`remember/recall/get/update/forget/list/reviews/review_resolve/stats`；capture/consolidate 不暴露；`export`/`import` 需显式开关）。
 - **传输**：当前实现为 **stdio**（`hitmind-mcp` / `python -m hitmind.mcp.server`），`agent_id` 取自 `--agent-id` 或 `HITMIND_AGENT_ID`（默认 `mcp`）。**streamable-HTTP + bearer + token→agent_id 尚未实现**（规划项）。
-- 工具返回 = §3 的 JSON 信封（字符串化）。
+- 工具返回 = #3 的 JSON 信封（字符串化）。
 
 ## 7. 当前范围之外
 

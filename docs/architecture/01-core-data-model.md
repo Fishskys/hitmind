@@ -22,8 +22,8 @@
 | 阶段 | 动词 | 说明 | 关键入参 |
 |---|---|---|---|
 | 写入 | `capture` | 原始逐条写入（**跳过写闸门**，用于基准逐轮/原始语料；精确去重可选） | content, kind, scope, topic |
-| 写入 | `remember` | 写一条记忆单元（**写前必检索 → 去重/冲突/版本化**，见 §5）；未给 importance 时取该 kind 默认重要性 | content, kind, scope, tags, importance |
-| 写入 | `update` | **版本化更新**：生成新版本、旧版转历史（默认保留 `version_keep` 份），非覆盖（§5） | id, fields |
+| 写入 | `remember` | 写一条记忆单元（**写前必检索 → 去重/冲突/版本化**，见 #5）；未给 importance 时取该 kind 默认重要性 | content, kind, scope, tags, importance |
+| 写入 | `update` | **版本化更新**：生成新版本、旧版转历史（默认保留 `version_keep` 份），非覆盖（#5） | id, fields |
 | 写入 | `forget` | **归档**（status=deleted；硬删 `purge` 不在当前范围） | id |
 | 读取 | `recall` | 检索（BM25+CJK n-gram + Dense + RRF + 可选 rerank，按 scope 过滤） | query, top_k, filters |
 | 读取 | `get` | 按 id 取正文（标题卡→正文展开） | id |
@@ -80,7 +80,7 @@
 
 **关系如何落到指针（无图）**：
 - **重复**：`dedup_hash` 精确 + 写闸门 Dice 近重复 → 不新建，保留原文。
-- **更新/替代**：版本化 + `superseded_by` 链（§5）。
+- **更新/替代**：版本化 + `superseded_by` 链（#5）。
 - **冲突/待复核**：新条以 `status=inactive` 入库并 `conflict_of` 指向旧条，旧条保持 active；`inactive` 不进召回。
 - **补充**：同类共存即可，不需要边。
 

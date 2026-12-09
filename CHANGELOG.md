@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Changed
+- **chat 批次改为「游标 + 静默封口」模型（修短会话漏记 / 修未按轮数切分 / 去 400 行上限）**：`note_activity` 只刷 `last_activity` 并重开尾巴，不再置单一 `pending_batch`；就绪状态改由 `cursor_id` 实时派生——满 `consolidate_every_turns`（默认 10）个真实 user 回合即一个固定批次（随时可抽、可累积多个），不足一批的尾巴在会话静默满 `chat_quiet_seconds`（新增，默认 3600s）或 `on_session_end` 时**封口**后抽取；后台执行器仍以 `idle_consolidate_seconds`（默认 300s）为起跑延迟，每轮排空一个 session 的整队列（所有满批 + 已封口尾巴）。新增 `sessions.committed/committed_at` 表示封口（替代单一 pending 标志、支持多个已封存批次）。读取改为**回合边界 + 分页**（`rows_after_turn_batch`，`StateDBSource`/`DaemonTurnStore`），彻底去掉固定 400 行上限，重工具扇出不再被截断；一个批次 = 一次 LLM 调用。文档 `§` 记号统一改为 `#`。
 - **抽取提示词新增三条记忆质量硬要求**：`HostClusterLLM._sys()` 为所有记忆抽取提示（chat 对话窗口 `_MSG_SYS`、压缩摘要全量 `_SEG_SYS`、增量 `_DELTA_SYS`）统一追加——每条新增记忆必须同时满足：① 在未来仍然有用；② 脱离当前对话依然能够理解（自包含）；③ 提供已有记忆库中没有的信息（不重复已知）。三条为常开要求（与 `memory_max_chars` 长度指令相互独立）。仅作用于"抽取记忆"提示，不改 topic 聚合与 review 提示。
 - **chat 批次触发线 = `consolidate_every_turns`（不再 ×2）**：`consolidate_every_turns` 现在同时是批大小和触发线——未处理的真实 user 回合数达到此值（默认 10）即标记待抽取批次，不再等到 `2×此值`（原默认触发线 20）。默认值仍为 10。同步更新 `settings_spec` 描述、DSH 面板提示、架构文档与相关测试（`engine.note_activity` 阈值改为 `max(1, consolidate_every_turns)`）。
 
@@ -18,7 +19,7 @@
 - **独立进程本地落盘**：MCP server / stdio daemon 使用 `RotatingFileHandler`（默认库同级 `logs/hitmind.log`，按大小轮转；daemon 另镜像 stderr），**从不写 stdout**（协议通道）。
 - **后台任务与关键路径审计**：chat 批次 / topic / review 的每轮结果、`ingest_compaction` 摘要、启动配置快照（version/platform/关键参数）；`note_activity` 的阈值判定、capture-policy 跳过原因、chat 批次各跳过原因均带 **per-session 原因**（仅计数与 id，绝不含正文）。
 - 新增配置分组「日志」：`log_level`（五级，默认 `INFO`）、`log_file`（`auto`/`stderr`/路径），同步到 DSH 插件；`.env.example` 补充 `LOG_*` 变量。
-- 文档：`06` 增「§6 日志与可观测性」与「排查指南（临时开 DEBUG + 症状→日志行对照）」。
+- 文档：`06` 增「#6 日志与可观测性」与「排查指南（临时开 DEBUG + 症状→日志行对照）」。
 
 ### Changed
 - `sync_user_min` 默认由 `5` 改为 `0`（不再按长度丢弃短 user 消息；空消息仍被清洗），避免连续短回复（如「已重启」）绕过 `note_activity`、致 chat 批次迟迟不触发。

@@ -37,7 +37,7 @@
 
 - Core 是**嵌入式 Python 库**；能 import Python 的宿主在进程内直连同一 SQLite 文件（零 IPC、最快）。
 - **嵌不了 Python 的宿主**走**薄 MCP server**：`stdio` 本地 / `streamable-HTTP` 带 bearer。
-- 两者共用**同一个 SQLite 文件** → 并发纪律是核心问题，见 [01 · 数据模型 §6](01-core-data-model.md)。
+- 两者共用**同一个 SQLite 文件** → 并发纪律是核心问题，见 [01 · 数据模型 #6](01-core-data-model.md)。
 
 ## 4. 能力范围
 

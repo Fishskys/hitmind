@@ -40,7 +40,7 @@
 
 ## 5. 更新/冲突的异步复核
 
-写闸门判为 versioned / inactive 的新条存 `inactive`（见 [01 §5](01-core-data-model.md)）。当 `inactive` 待复核数 > `review_trigger_min`（默认 3）时，闲时任务 `run_review_task()`（宿主 LLM，离线）逐条判定是否同一件事并决定是否以旧条 `root_id` 生成新版本。
+写闸门判为 versioned / inactive 的新条存 `inactive`（见 [01 #5](01-core-data-model.md)）。当 `inactive` 待复核数 > `review_trigger_min`（默认 3）时，闲时任务 `run_review_task()`（宿主 LLM，离线）逐条判定是否同一件事并决定是否以旧条 `root_id` 生成新版本。
 
 ## 6. 召回扩展
 
@@ -48,7 +48,7 @@
 
 ## 7. 可调参数
 
-见 [06 · 工程骨架 §4](06-engineering.md) 的召回 / Topic 聚类分组。关键项：
+见 [06 · 工程骨架 #4](06-engineering.md) 的召回 / Topic 聚类分组。关键项：
 
 | 键 | 默认 | 说明 |
 |---|---|---|

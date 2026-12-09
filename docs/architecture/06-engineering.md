@@ -77,8 +77,9 @@ Core 是嵌入式 Python 库，可被宿主进程直接 import。按宿主能力
 | 召回 | `rel_weight` / `importance_weight` | 0.8 / 0.1 | 最终分权重（余下给新鲜度）|
 | 捕获 | `sync_roles` | user | 自动捕获角色（`user` / `user,assistant`）|
 | 捕获 | `sync_user_min` / `sync_assistant_min` | 0 / 10 | 消息最小长度（字符），短于此不捕获；**user 默认 0=不限**，仅空消息被过滤 |
-| 抽取批次 | `consolidate_every_turns` | 10 | chat 批次轮数阈值；未处理**真实 user 回合**数达到此值（默认 10）时标记待抽取（此值同时是批大小和触发线）|
-| 抽取批次 | `idle_consolidate_seconds` | 300 | 会话空闲满多久后由后台 runner 执行抽取（0=关闭）|
+| 抽取批次 | `consolidate_every_turns` | 10 | chat **单批回合数**：每个固定批次包含的真实 user 回合上限，满此数切一批=一次 LLM；不足一批的尾巴靠静默封口 |
+| 抽取批次 | `chat_quiet_seconds` | 3600 | **静默封口**：会话静默满此秒数后，把不足一批的尾巴封口成一批待抽取（短会话也能进记忆）；0=关闭 |
+| 抽取批次 | `idle_consolidate_seconds` | 300 | 会话空闲满多久后由后台 runner 开始抽取（0=关闭）|
 | 记忆抽取 | `memory_max_chars` | 1024 | 单条记忆最大字符数（动态写入提示词，超出提示拆分）|
 | 记忆抽取 | `time_normalize` | true | 写入时相对日期归一开关 |
 
@@ -127,8 +128,8 @@ Core 是嵌入式 Python 库，可被宿主进程直接 import。按宿主能力
 | 症状 | 先看这行日志 | 说明 |
 |---|---|---|
 | 消息根本没被捕获 | `sync_turn skip capture sid= role=user len= user_min=`（DEBUG） | 被 capture_policy 挡掉（多为字数门槛）。改 `sync_user_min`（默认 0=不限）。|
-| 没到触发线 | `note_activity sid= cursor= unprocessed= threshold= pending=`（DEBUG） | 看未处理回合数 vs 阈值(= `consolidate_every_turns`)。|
-| 到了线但没置位 | `note_activity` 无输出 + `chat batch due`（INFO）缺失 | state_source 不可用或无会话（`note_activity skip`）。|
+| 没到触发线 | `note_activity sid= cursor= unprocessed= threshold= pending=`（DEBUG，旧版）/ `chat_batch pass ... deferred= batches=`（INFO） | 看未处理真实 user 回合数 vs `consolidate_every_turns`；不足一批的尾巴要等 `chat_quiet_seconds` 静默封口。|
+| 短会话没进记忆 | 静默是否已满 `chat_quiet_seconds` | 不足一批的尾巴需静默封口；确认 `chat_quiet_seconds`（默认 3600）与 `idle_consolidate_seconds`，或会话结束时是否触发 `on_session_end`。|
 | 置位了但没抽 | `chat_batch skip sid= reason=empty/no_llm/llm_failed/cooldown`（INFO/WARNING） | 逐条原因：empty=读不到消息；no_llm=宿主 LLM 不可用；llm_failed=抽取返回非法；cooldown=连续失败冷却。|
 | 抽取在读时异常 | `state.db read failed (...)`（WARNING） | state.db 读取异常（如连接/线程/权限问题）。|
 | 跑了哪版/什么配置 | 启动行 `hitmind ready version= ... consolidate_every_turns= ... sync_user_min= ...`（INFO） | 一眼确认版本与关键配置，排除"跑了旧代码"。|
