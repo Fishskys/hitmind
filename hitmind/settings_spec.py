@@ -71,7 +71,7 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("sync_assistant_min", "HITMIND_SYNC_ASSISTANT_MIN", K_NUMBER, 10,
             "assistant 消息最小长度（字符）", "短于此长度的 assistant 消息不捕获。", G_EXTRACT, cast="int"),
     Setting("consolidate_every_turns", "HITMIND_SYNC_CONSOLIDATE_EVERY", K_NUMBER, 10,
-            "chat 批次轮数阈值", "每达到此值对应的真实对话回合数（user 消息数）即标记一个待处理批次（闲时抽取）——此值同时是批大小和触发线。", G_EXTRACT,
+            "chat 单批回合数", "每个固定批次包含的真实对话回合数（user 消息数）上限；满此数即切出一个批次（一次 LLM 抽取）。不足此数的尾巴在会话静默满「chat 静默窗口」后封口抽取。", G_EXTRACT,
             engine_arg="consolidate_every_turns", cast="int"),
     Setting("memory_max_chars", "HITMIND_MEMORY_MAX_CHARS", K_NUMBER, 1024,
             "单条记忆最大长度（字符）",
@@ -99,6 +99,10 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("idle_poll_seconds", "HITMIND_IDLE_POLL_SECONDS", K_NUMBER, 60,
             "后台轮询间隔（秒）", "闲时后台线程每隔多少秒检查一次是否有待办（最小 15）。", G_EXTRACT,
             engine_arg="idle_poll_seconds", cast="int"),
+    Setting("chat_quiet_seconds", "HITMIND_CHAT_QUIET_SECONDS", K_NUMBER, 3600,
+            "chat 静默封口（秒）",
+            "会话静默达到此秒数（无新消息）后，把不足「chat 单批回合数」的尾巴封口成一个批次待抽取；短会话因此也能进记忆。0=关闭静默封口（只靠满批与会话结束）。",
+            G_EXTRACT, engine_arg="chat_quiet_seconds", cast="int"),
 
     # ============================ 召回 ============================ #
     Setting("recall_top_k", "HITMIND_RECALL_TOP_K", K_NUMBER, 5, "召回条数（top_k）",

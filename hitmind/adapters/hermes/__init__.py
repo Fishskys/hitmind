@@ -448,10 +448,11 @@ def register(ctx) -> None:
                 return v if (v is not None and v != "") else _BK[k].default
             logger.info(
                 "hitmind ready version=%s platform=hermes consolidate_every_turns=%s "
-                "sync_user_min=%s sync_roles=%s idle_consolidate=%ss log_level=%s",
+                "sync_user_min=%s sync_roles=%s idle_consolidate=%ss chat_quiet=%ss log_level=%s",
                 _hm_ver,
                 _cfgval("consolidate_every_turns"), _cfgval("sync_user_min"),
                 _cfgval("sync_roles"), _cfgval("idle_consolidate_seconds"),
+                _cfgval("chat_quiet_seconds"),
                 _cfg.get("log_level") or "INFO",
             )
         except Exception:  # pragma: no cover - startup log must never break registration

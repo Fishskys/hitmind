@@ -93,6 +93,7 @@ export const Config = Schema.object({
   chatCooldownSeconds: Schema.number().default(1200).volatile(),
   idleConsolidateSeconds: Schema.number().default(300).volatile(),
   idlePollSeconds: Schema.number().default(60).volatile(),
+  chatQuietSeconds: Schema.number().default(3600).volatile(),
   // -- 召回 / 打分 --
   injectTopK: Schema.number().default(5).volatile(),
   denseFloor: Schema.number().default(0.5).volatile(),
@@ -152,6 +153,7 @@ const CFG_ENV = [
   ['chatCooldownSeconds', 'HITMIND_CHAT_COOLDOWN_SECONDS', 'i', 1200],
   ['idleConsolidateSeconds', 'HITMIND_IDLE_CONSOLIDATE_SECONDS', 'i', 300],
   ['idlePollSeconds', 'HITMIND_IDLE_POLL_SECONDS', 'i', 60],
+  ['chatQuietSeconds', 'HITMIND_CHAT_QUIET_SECONDS', 'i', 3600],
   ['injectTopK', 'HITMIND_RECALL_TOP_K', 'i', 5],
   ['denseFloor', 'HITMIND_DENSE_FLOOR', 'f', 0.5],
   ['relWeight', 'HITMIND_REL_WEIGHT', 'f', 0.8],
