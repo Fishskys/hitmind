@@ -198,7 +198,7 @@ class Engine:
         self.rerank_enabled = (bool(rerank_enabled) if rerank_enabled is not None
                                else os.environ.get("HITMIND_RERANK_ENABLED", "1") not in ("0", "false", "False", ""))
         self.rerank_pool = max(1, int(rerank_pool) if rerank_pool is not None
-                               else int(os.environ.get("HITMIND_RERANK_POOL", "30")))
+                               else int(os.environ.get("HITMIND_RERANK_POOL", "15")))
         self.episode_ttl_days = _cfg(episode_ttl_days, "HITMIND_EPISODE_TTL_DAYS", 90)
         # idle threshold (seconds) before background tasks run for a session; 0 disables
         self.idle_consolidate_seconds = _cfg(idle_consolidate_seconds, "HITMIND_IDLE_CONSOLIDATE_SECONDS", 300)
@@ -1995,7 +1995,7 @@ def make_embedder_from_env() -> Embedder:
     base = os.environ.get("HITMIND_EMBED_BASE_URL")
     if not base:
         return NullEmbedder()
-    model = os.environ.get("HITMIND_EMBED_MODEL", "embeddinggemma-2")
+    model = os.environ.get("HITMIND_EMBED_MODEL", "")
     key = os.environ.get("HITMIND_EMBED_API_KEY", "")
     return HttpEmbedder(base, model, key)
 

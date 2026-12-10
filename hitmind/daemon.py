@@ -328,16 +328,16 @@ class Daemon:
         # capture policy (same as the plugin's; defensive backstop). reads HITMIND_* env.
         from .capture_policy import parse_contexts as _pc
         from .capture_policy import parse_roles as _pr
-        self._sync_roles = _pr(os.environ.get("HITMIND_SYNC_ROLES", "user"))
+        self._sync_roles = _pr(os.environ.get("HITMIND_SYNC_ROLES", "user,assistant"))
         self._skip_contexts = _pc(os.environ.get("HITMIND_SKIP_CONTEXTS", ""))
         try:
             self._user_min = int(os.environ.get("HITMIND_SYNC_USER_MIN", "0"))
         except (TypeError, ValueError):
             self._user_min = 0
         try:
-            self._assistant_min = int(os.environ.get("HITMIND_SYNC_ASSISTANT_MIN", "10"))
+            self._assistant_min = int(os.environ.get("HITMIND_SYNC_ASSISTANT_MIN", "0"))
         except (TypeError, ValueError):
-            self._assistant_min = 10
+            self._assistant_min = 0
 
         # interactive engine (tools/recall) + worker engine (idle extraction)
         self.serve = _build_engine(db_path, agent_id, with_runner_tasks=False)

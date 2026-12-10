@@ -170,7 +170,7 @@ class HitMindMemoryProvider(MemoryProvider):  # type: ignore[misc]
             from ...core.embedder import HttpEmbedder
             embedder = HttpEmbedder(
                 str(base_url),
-                str(self._config_value("embedding_model", "HITMIND_EMBED_MODEL", "embeddinggemma-2")),
+                str(self._config_value("embedding_model", "HITMIND_EMBED_MODEL", "")),
                 os.environ.get("HITMIND_EMBED_API_KEY", ""),
             )
         else:
@@ -178,8 +178,7 @@ class HitMindMemoryProvider(MemoryProvider):  # type: ignore[misc]
         # reranker: same local-embed base_url as embedding (the /rerank route sits at the
         # server root). Built only when enabled + a model id is set; otherwise NullReranker.
         _rerank_enabled = self._config_bool("rerank_enabled", "HITMIND_RERANK_ENABLED", True)
-        _rerank_model = self._config_value("rerank_model", "HITMIND_RERANK_MODEL",
-                                           "temsa/mmarco-mMiniLMv2-L12-H384-v1-onnx-cpu-qint8")
+        _rerank_model = self._config_value("rerank_model", "HITMIND_RERANK_MODEL", "")
         if _rerank_enabled and _rerank_model and (base_url or os.environ.get("HITMIND_RERANK_BASE_URL")
                                                   or os.environ.get("HITMIND_EMBED_BASE_URL")):
             from ...core.embedder import make_reranker
@@ -228,10 +227,10 @@ class HitMindMemoryProvider(MemoryProvider):  # type: ignore[misc]
         # adapter-level extraction policy (config first, env fallback)
         self._sync_roles = {
             r.strip().lower()
-            for r in str(self._config_value("sync_roles", "HITMIND_SYNC_ROLES", "user")).split(",") if r.strip()
+            for r in str(self._config_value("sync_roles", "HITMIND_SYNC_ROLES", "user,assistant")).split(",") if r.strip()
         } & {"user", "assistant"}
         self._user_min_len = self._config_value("sync_user_min", "HITMIND_SYNC_USER_MIN", 0, int)
-        self._assistant_min_len = self._config_value("sync_assistant_min", "HITMIND_SYNC_ASSISTANT_MIN", 10, int)
+        self._assistant_min_len = self._config_value("sync_assistant_min", "HITMIND_SYNC_ASSISTANT_MIN", 0, int)
         self._skip_contexts = {
             s.strip().lower() for s in str(self._config_value(
                 "skip_contexts", "HITMIND_SKIP_CONTEXTS", "cron,subagent,flush,background,skill_loop"
