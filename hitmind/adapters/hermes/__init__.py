@@ -254,10 +254,10 @@ class HitMindMemoryProvider(MemoryProvider):  # type: ignore[misc]
         self._engine._llm = HostClusterLLM(plugin_llm) if plugin_llm is not None else None
         if self._engine._llm is not None:
             self._engine._llm.memory_max_chars = self._engine.memory_max_chars
-        # ---- mode (work vs chat) by platform; chat by default, config-overridable ----
+        # ---- mode (work vs chat) by platform; chat by default (work_platforms empty) ----
         platform = str(kwargs.get("platform") or os.environ.get("HITMIND_PLATFORM") or "").lower()
         work = {p.strip().lower() for p in os.environ.get(
-            "HITMIND_WORK_PLATFORMS", "desktop,cli,tui,local").split(",") if p.strip()}
+            "HITMIND_WORK_PLATFORMS", "").split(",") if p.strip()}
         self._mode = "work" if platform in work else "chat"
         # ---- L0 read-only source over Hermes state.db (never copied into HitMind) ----
         try:

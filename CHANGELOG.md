@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Changed
+- **默认所有平台都用 chat 模式（`work_platforms` 默认清空）**：`work_platforms` / `HITMIND_WORK_PLATFORMS` 默认值由 `desktop,cli,tui,local` 改为**空**——即默认没有任何平台走 work（压缩驱动）模式，全部按 chat（游标+静默封口+批次抽取）处理。work 模式仍可通过配置显式指定平台启用。同步更新适配器默认、settings_spec 文案、配置基线文档与测试。
 - **episode 改为「每 session 多行」+ 新增规范化原始消息快照 `message`**：放弃「一 session 一 episode」的 UNIQUE 约束（原 upsert 会让 chat 批次行与压缩摘要互相覆盖/横跳）；`add_episode` 改为每条 INSERT（chat 每批一行、work 每次压缩一行），`episode` 保留 `id`(PK) 与 `session_id`(普通索引)。新增 `episodes.message` 字段，chat 与 work 都存**规范化原始消息 JSON**（`core/canonical.py`：保留 user 消息、assistant 最终回复、有价值的工具调用与结果、顺序、原始 id、时间戳；丢弃系统提示词、内部元数据、超大/二进制工具输出）。work 的原始消息从 state.db 读取（含 active=0 归档行）。schema 升 v2，含 v1→v2 就地重建迁移（保留旧行、message 占位）。
 - **chat 批次改为「游标 + 静默封口」模型（修短会话漏记 / 修未按轮数切分 / 去 400 行上限）**：`note_activity` 只刷 `last_activity` 并重开尾巴，不再置单一 `pending_batch`；就绪状态改由 `cursor_id` 实时派生——满 `consolidate_every_turns`（默认 10）个真实 user 回合即一个固定批次（随时可抽、可累积多个），不足一批的尾巴在会话静默满 `chat_quiet_seconds`（新增，默认 3600s）或 `on_session_end` 时**封口**后抽取；后台执行器仍以 `idle_consolidate_seconds`（默认 300s）为起跑延迟，每轮排空一个 session 的整队列（所有满批 + 已封口尾巴）。新增 `sessions.committed/committed_at` 表示封口（替代单一 pending 标志、支持多个已封存批次）。读取改为**回合边界 + 分页**（`rows_after_turn_batch`，`StateDBSource`/`DaemonTurnStore`），彻底去掉固定 400 行上限，重工具扇出不再被截断；一个批次 = 一次 LLM 调用。文档 `§` 记号统一改为 `#`。
 - **抽取提示词新增三条记忆质量硬要求**：`HostClusterLLM._sys()` 为所有记忆抽取提示（chat 对话窗口 `_MSG_SYS`、压缩摘要全量 `_SEG_SYS`、增量 `_DELTA_SYS`）统一追加——每条新增记忆必须同时满足：① 在未来仍然有用；② 脱离当前对话依然能够理解（自包含）；③ 提供已有记忆库中没有的信息（不重复已知）。三条为常开要求（与 `memory_max_chars` 长度指令相互独立）。仅作用于"抽取记忆"提示，不改 topic 聚合与 review 提示。

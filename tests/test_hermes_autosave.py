@@ -5,6 +5,7 @@ the configured turn count accumulated, flags a batch for the idle runner. Work m
 compaction-driven. These tests pin that contract (runner disabled via conftest).
 """
 
+import os
 import tempfile
 
 from hitmind.adapters.hermes import HitMindMemoryProvider
@@ -44,20 +45,36 @@ def test_sync_turn_no_longer_writes_memories_chat():
 
 
 def test_work_mode_sync_turn_is_noop():
-    p = _prov(platform="desktop")  # work
-    assert p._mode == "work"
-    p._engine.state_source = _FakeSource(100)
-    p.sync_turn("这是一句足够长的用户消息内容", "好的", session_id="s")
-    assert p._engine.list(limit=50)["data"]["total"] == 0
-    assert p._engine.session_state("s")["pending_batch"] == 0  # work never flags chat batch
-    p.shutdown()
+    # work is opt-in now: set work_platforms=desktop to make desktop a work platform
+    os.environ["HITMIND_WORK_PLATFORMS"] = "desktop"
+    try:
+        p = _prov(platform="desktop")  # work
+        assert p._mode == "work"
+        p._engine.state_source = _FakeSource(100)
+        p.sync_turn("这是一句足够长的用户消息内容", "好的", session_id="s")
+        assert p._engine.list(limit=50)["data"]["total"] == 0
+        assert p._engine.session_state("s")["pending_batch"] == 0  # work never flags chat batch
+        p.shutdown()
+    finally:
+        os.environ.pop("HITMIND_WORK_PLATFORMS", None)
 
 
 def test_mode_by_platform():
-    assert _prov(platform="desktop")._mode == "work"
-    assert _prov(platform="cli")._mode == "work"
+    # DEFAULT: work_platforms empty -> ALL platforms are chat
+    assert _prov(platform="desktop")._mode == "chat"
+    assert _prov(platform="cli")._mode == "chat"
     assert _prov(platform="feishu")._mode == "chat"
     assert _prov(platform="telegram")._mode == "chat"
+
+
+def test_work_mode_opt_in_via_config():
+    os.environ["HITMIND_WORK_PLATFORMS"] = "desktop,cli"
+    try:
+        assert _prov(platform="desktop")._mode == "work"
+        assert _prov(platform="cli")._mode == "work"
+        assert _prov(platform="feishu")._mode == "chat"
+    finally:
+        os.environ.pop("HITMIND_WORK_PLATFORMS", None)
 
 
 def test_non_primary_context_skipped():
