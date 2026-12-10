@@ -7,6 +7,16 @@ import tempfile
 from hitmind import capture_policy as cp
 
 
+def test_parse_roles_four_options_and_alias():
+    assert cp.parse_roles("user") == {"user"}
+    assert cp.parse_roles("user,assistant") == {"user", "assistant"}
+    assert cp.parse_roles("user,assistant,tool_call") == {"user", "assistant", "tool_call"}
+    # tool_result is an alias for the canonical 'tool' entry role
+    assert cp.parse_roles("user,assistant,tool_call,tool_result") == {"user", "assistant", "tool_call", "tool"}
+    assert cp.parse_roles("") == {"user"}
+    assert cp.parse_roles(None) == {"user"}
+
+
 def test_should_capture_role_filter():
     roles = cp.parse_roles("user")
     assert cp.should_capture("assistant", "x" * 50, roles=roles, user_min=5, assistant_min=10)[0] is False
@@ -48,24 +58,30 @@ def test_custom_sanitizer_used():
     assert ok is True and clean == "keep me please"
 
 
-def test_daemon_append_turn_applies_policy(monkeypatch):
-    """Defensive backstop: the daemon drops short/skip turns even if the plugin sends them."""
+def test_daemon_append_turn_stores_all_roles(monkeypatch):
+    """append_turn stores ALL roles (complete message); only skip_contexts gates capture.
+
+    Role/length no longer gate storage — they are applied later at extraction time so the
+    Episode.message is always the complete normalized transcript.
+    """
     monkeypatch.setenv("HITMIND_SYNC_ROLES", "user")
     monkeypatch.setenv("HITMIND_SYNC_USER_MIN", "5")
+    monkeypatch.setenv("HITMIND_SKIP_CONTEXTS", "cron")
     from hitmind.daemon import Daemon
     d = Daemon(tempfile.mktemp(suffix=".db"), agent_id="t")
     try:
-        # too-short user turn -> skipped, no row
+        # short user turn -> STILL stored (length no longer gates capture)
         r = d.handle("append_turn", {"session_id": "s1", "role": "user", "content": "hi"})
-        assert r.get("skipped") == "policy"
-        assert d.store.count_after("s1") == 0
-        # assistant not in sync_roles -> skipped
-        r = d.handle("append_turn", {"session_id": "s1", "role": "assistant", "content": "a long assistant reply"})
-        assert r.get("skipped") == "policy"
-        # long-enough user turn -> stored
-        r = d.handle("append_turn", {"session_id": "s1", "role": "user", "content": "this is a real long user message"})
         assert r.get("ok") is True and r.get("id")
         assert d.store.count_after("s1") == 1
+        # assistant NOT in sync_roles -> STILL stored (role no longer gates capture)
+        r = d.handle("append_turn", {"session_id": "s1", "role": "assistant", "content": "a long assistant reply"})
+        assert r.get("ok") is True and r.get("id")
+        assert d.store.count_after("s1") == 2
+        # skip_context still drops the turn
+        r = d.handle("append_turn", {"session_id": "s1", "role": "user", "content": "run the cron job", "context": "cron"})
+        assert r.get("skipped") == "policy"
+        assert d.store.count_after("s1") == 2
     finally:
         d.store.close()
         for e in (d.serve, d.worker):

@@ -578,10 +578,7 @@ export async function apply(ctx, config) {
       timers.set(sid, setTimeout(() => flush(sid), Math.max(1000, Number(rv(cfg.captureFlushMs, 8000)))))
     }
     // capture-policy inputs, read live from volatile config (change takes effect next turn)
-    const capRoles = () => parseRoles(rv(cfg.syncRoles, 'user'))
     const capSkip = () => parseContexts(rv(cfg.skipContexts, ''))
-    const capUMin = () => Number(rv(cfg.syncUserMin, 0))
-    const capAMin = () => Number(rv(cfg.syncAssistantMin, 10))
     ctx.on('session/event', (session, event) => {
       try {
         if (!rv(cfg.captureEnabled, true)) return
@@ -590,26 +587,27 @@ export async function apply(ctx, config) {
         const sid = String(session.id)
         let role = null
         let text = ''
+        let finishReason = null
+        let displayKind = null
         if (event.type === 'user/message') {
           if (event.data?.source?.kind !== 'user') return
           role = 'user'; text = blocksToText(event.data.content)
         } else if (event.type === 'assistant/message') {
           role = 'assistant'; text = blocksToText(event.data?.content)
+          finishReason = event.data?.finishReason ?? event.data?.finish_reason ?? null
+          displayKind = event.data?.displayKind ?? event.data?.display_kind ?? null
         } else {
           return
         }
         if (!text || !text.trim()) return
-        // Apply the shared capture policy (role set / min length / machine-envelope strip /
-        // skip-context) so sync_roles·sync_user_min·sync_assistant_min·skip_contexts take effect.
-        const decision = shouldCapture(role, text, {
-          roles: capRoles(),
-          userMin: capUMin(),
-          assistantMin: capAMin(),
-          context: event.data?.context ?? event.data?.agentContext ?? session.context,
-          skipContexts: capSkip(),
-        })
-        if (!decision.ok) return
-        sidecar.request('append_turn', { session_id: sid, role, content: decision.text }, 8000)
+        // Store ALL roles (complete message): the ONLY capture-time gate is skip_contexts.
+        // Role + length are applied later, at extraction time (engine), so message stays full.
+        const skipContexts = capSkip()
+        const context = event.data?.context ?? event.data?.agentContext ?? session.context
+        if (context != null && skipContexts && skipContexts.has(String(context).trim().toLowerCase())) return
+        sidecar.request('append_turn', {
+          session_id: sid, role, content: text, finish_reason: finishReason, display_kind: displayKind,
+        }, 8000)
           .then(() => schedule(sid))
           .catch((err) => ctx.logger?.warn?.(`[hitmind] append_turn failed: ${String(err)}`))
       } catch (err) {

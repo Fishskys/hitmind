@@ -470,17 +470,22 @@ class Daemon:
         if method == "recall_inject":
             return self._recall_inject(params)
         if method == "append_turn":
-            from .capture_policy import should_capture as _sc
+            from .capture_policy import sanitize_user_content as _san
             role = params.get("role", "user")
-            ok, clean = _sc(
-                role, params.get("content", ""),
-                roles=self._sync_roles, user_min=self._user_min,
-                assistant_min=self._assistant_min, context=params.get("context"),
-                skip_contexts=self._skip_contexts, sanitizer=lambda x: x,
-            )
-            if not ok:
+            context = params.get("context")
+            # Only skip_contexts (machine/background contexts) gate capture. Role and length
+            # are NOT filtered here — they are applied later, at extraction time, so the
+            # stored Episode.message is always the COMPLETE normalized transcript (all roles).
+            if context is not None and self._skip_contexts and str(context).strip().lower() in self._skip_contexts:
                 return {"ok": True, "skipped": "policy"}
-            mid = self.store.append(params["session_id"], role, clean)
+            content = params.get("content", "") or ""
+            if str(role).strip().lower() == "user":
+                content = _san(content) or ""  # strip machine envelopes; keep human text
+            mid = self.store.append(
+                params["session_id"], role, content,
+                finish_reason=params.get("finish_reason"),
+                display_kind=params.get("display_kind"),
+            )
             return {"ok": True, "id": mid}
         if method == "note_turn":
             return self.serve.note_activity(params["session_id"])

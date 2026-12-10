@@ -54,13 +54,26 @@ def sanitize_user_content(text: str | None) -> str | None:
 
 
 def parse_roles(raw: str | Iterable[str] | None) -> set[str]:
-    """Parse a ``sync_roles`` value ("user" / "user,assistant") into a role set."""
+    """Parse a ``sync_roles`` value into a set of canonical extraction roles.
+
+    Accepts ``user`` / ``assistant`` / ``tool_call`` / ``tool_result`` (alias → ``tool``).
+    Returns the intersection with the known set (empty → ``{"user"}``). Note: this set is
+    used BOTH as the capture-time role gate (Hermes/DSH) and as the extraction-input filter;
+    the two are coherent because ``tool_call``/``tool`` rows are emitted by the canonicalizer
+    and never arrive as host sync turns.
+    """
     if raw is None:
         return {"user"}
     if not isinstance(raw, str):
         raw = ",".join(str(x) for x in raw)
-    roles = {r.strip().lower() for r in raw.split(",") if r.strip()}
-    return roles & {"user", "assistant"} or {"user"}
+    alias = {"tool_result": "tool"}
+    roles = set()
+    for r in raw.split(","):
+        r = r.strip().lower()
+        if not r:
+            continue
+        roles.add(alias.get(r, r))
+    return (roles & {"user", "assistant", "tool_call", "tool"}) or {"user"}
 
 
 def parse_contexts(raw: str | Iterable[str] | None) -> set[str]:

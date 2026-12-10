@@ -47,13 +47,13 @@ def _is_binary(s: str) -> bool:
     return "\x00" in s
 
 
-def canonicalize(rows, *, tool_output_max: int = TOOL_OUTPUT_MAX) -> str:
-    """Return a JSON array (string) of canonical entries for ``rows`` (list of dicts with
-    id/role/content and optional timestamp/tool_name/tool_calls). Never raises.
+def canonical_entries(rows, *, tool_output_max: int = TOOL_OUTPUT_MAX) -> list[dict]:
+    """Return the list of canonical entries for ``rows`` (see module docstring). Never raises.
 
     The ONLY size limit is on tool RESULTS (``role=tool``): longer than ``tool_output_max``
     (default 2000) chars -> truncated (binary -> placeholder). User messages, the assistant's
-    final reply, and tool-call args are stored in full (no cap)."""
+    final reply, and tool-call args are stored in full (no cap).
+    """
     out: list[dict] = []
     seq = 0
     for r in rows or []:
@@ -95,6 +95,12 @@ def canonicalize(rows, *, tool_output_max: int = TOOL_OUTPUT_MAX) -> str:
             # any other role = internal run metadata -> dropped
         except Exception:
             continue
+    return out
+
+
+def canonicalize(rows, *, tool_output_max: int = TOOL_OUTPUT_MAX) -> str:
+    """Return a JSON array (string) of canonical entries for ``rows``. Never raises."""
+    out = canonical_entries(rows, tool_output_max=tool_output_max)
     try:
         return json.dumps(out, ensure_ascii=False)
     except Exception:

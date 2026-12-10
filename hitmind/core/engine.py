@@ -139,7 +139,10 @@ class Engine:
                  importance_weight: float | None = None,
                  capacity_warn: int | None = None,
                  time_normalize: bool | None = None,
-                 tz_hours: float | None = None):
+                 tz_hours: float | None = None,
+                 sync_roles: str | set | None = None,
+                 sync_user_min: int | None = None,
+                 sync_assistant_min: int | None = None):
         self.db_path = db_path
         self.agent_id = agent_id
         self.embedder: Embedder = embedder or NullEmbedder()
@@ -200,6 +203,16 @@ class Engine:
         self.rerank_pool = max(1, int(rerank_pool) if rerank_pool is not None
                                else int(os.environ.get("HITMIND_RERANK_POOL", "15")))
         self.episode_ttl_days = _cfg(episode_ttl_days, "HITMIND_EPISODE_TTL_DAYS", 90)
+        # ---- extraction-input scope (role/length filter for what is fed to the LLM) ----
+        # NOTE: sync_roles does NOT affect the stored Episode.message (always the full
+        # canonical snapshot) nor the turn count (driven by user + Assistant-Final). It only
+        # selects which roles of the batch window are sent to the extraction LLM.
+        from ..capture_policy import parse_roles as _parse_roles
+        if sync_roles is None:
+            sync_roles = os.environ.get("HITMIND_SYNC_ROLES", "user,assistant")
+        self.sync_roles = _parse_roles(sync_roles)
+        self.sync_user_min = max(0, _cfg(sync_user_min, "HITMIND_SYNC_USER_MIN", 0))
+        self.sync_assistant_min = max(0, _cfg(sync_assistant_min, "HITMIND_SYNC_ASSISTANT_MIN", 0))
         # idle threshold (seconds) before background tasks run for a session; 0 disables
         self.idle_consolidate_seconds = _cfg(idle_consolidate_seconds, "HITMIND_IDLE_CONSOLIDATE_SECONDS", 300)
         # chat-batch cooldown after too many consecutive extraction failures: keep the
@@ -1179,6 +1192,42 @@ class Engine:
         except Exception:
             return self.state_source
 
+    def _extraction_input(self, msgs: list[dict]) -> list[dict]:
+        """Filter a batch window's canonical entries down to the EXTRACTION INPUT.
+
+        Applies ``sync_roles`` (which canonical roles to feed the LLM) and the per-role
+        length floors (``sync_user_min`` / ``sync_assistant_min``). This does NOT touch the
+        stored Episode.message (always the full ``canonicalize(msgs)``) nor the turn count.
+        Role mapping: canonical ``tool_call`` / ``tool`` are kept only when selected.
+        """
+        roles = self.sync_roles
+        umin = int(self.sync_user_min)
+        amin = int(self.sync_assistant_min)
+        out: list[dict] = []
+        for e in msgs:
+            role = (e.get("role") or "").strip().lower()
+            content = e.get("content") or ""
+            if role == "user":
+                if "user" not in roles or len(content.strip()) <= umin:
+                    continue
+                out.append({"role": "user", "content": content})
+            elif role == "assistant":
+                if "assistant" not in roles or len(content.strip()) <= amin:
+                    continue
+                out.append({"role": "assistant", "content": content})
+            elif role == "tool_call":
+                if "tool_call" not in roles:
+                    continue
+                name = e.get("name") or ""
+                args = e.get("args") or ""
+                out.append({"role": "tool_call", "content": f"{name}({args})".strip()})
+            elif role == "tool":
+                if "tool" not in roles:
+                    continue
+                name = e.get("name") or ""
+                out.append({"role": "tool", "content": f"[{name}] {content}".strip()})
+        return out
+
     @_locked
     def process_chat_batch(self, session_id: str) -> dict:
         """Extract one chat batch for a session and commit the cursor (or not)."""
@@ -1210,15 +1259,31 @@ class Engine:
             return models.ok({"skipped": "empty", "committed": True})
         msgs = nonempty
         last_id = int(msgs[-1]["id"])
-        if getattr(self._llm, "ok", False) is not True:
+        first_id = int(msgs[0]["id"])
+        # Canonical entries are the FULL snapshot (stored as message) AND the source we
+        # SELECT the extraction input from (role/length filter). Filtering never changes
+        # what's stored — message is always the complete canonical snapshot.
+        try:
+            from .canonical import canonical_entries, canonicalize
+            entries = canonical_entries(msgs)
+            batch_message = canonicalize(msgs)
+        except Exception:
+            entries, batch_message = [], None
+        ext_input = self._extraction_input(entries)
+        if ext_input and getattr(self._llm, "ok", False) is not True:
             logger.warning("chat_batch skip sid=%s reason=no_llm (LLM unavailable) msgs=%d",
                            session_id, len(msgs))
             gave_up = self._chat_batch_fail(st, session_id, reason="no_llm")
             if gave_up is not None:
                 return gave_up
             return models.ok({"skipped": "no_llm", "committed": False})
-        verdict = self._llm.extract_from_messages(
-            [{"role": m.get("role") or "user", "content": m.get("content") or ""} for m in msgs])
+        if not ext_input:
+            # the configured extraction scope yields nothing (e.g. only short assistant
+            # turns with a high assistant_min, or roles that this window doesn't contain):
+            # consume the batch with 0 memories so the cursor advances (never loop).
+            verdict = {"memories": []}
+        else:
+            verdict = self._llm.extract_from_messages(ext_input)
         if not isinstance(verdict, dict):
             # extraction FAILED: keep cursor + pending, count a retry (bounded via cooldown)
             logger.warning("chat_batch skip sid=%s reason=llm_failed msgs=%d verdict_type=%s",
@@ -1227,12 +1292,6 @@ class Engine:
             if gave_up is not None:
                 return gave_up
             return models.ok({"skipped": "llm_failed", "committed": False})
-        first_id = int(msgs[0]["id"])
-        try:
-            from .canonical import canonicalize
-            batch_message = canonicalize(msgs)
-        except Exception:
-            batch_message = None
         ep = self.add_episode("", session_id=session_id, mode="chat", trigger="chat_batch",
                               summary_kind="window", message=batch_message,
                               message_id_range=[first_id, last_id],

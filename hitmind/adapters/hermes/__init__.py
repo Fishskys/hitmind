@@ -328,10 +328,14 @@ class HitMindMemoryProvider(MemoryProvider):  # type: ignore[misc]
             if self._mode != "chat":
                 return  # work: capture is compaction-driven via the hook
             from ...capture_policy import should_capture
+            # Capture-time gate is only "is this a real user turn?" (role in host set +
+            # not a skipped context + non-machine text). Length floors do NOT gate capture —
+            # they are applied later, at extraction time (engine._extraction_input), so a
+            # batch is still triggered for short turns; only what is FED to the LLM is filtered.
             ok, _clean = should_capture(
                 "user", user_content,
-                roles=self._sync_roles, user_min=self._user_min_len,
-                assistant_min=self._assistant_min_len,
+                roles=self._sync_roles, user_min=0,
+                assistant_min=0,
                 context=self._agent_context, skip_contexts=self._skip_contexts,
                 sanitizer=sanitize_user_content,
             )
