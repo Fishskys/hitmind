@@ -47,17 +47,25 @@ def test_large_tool_output_truncated_with_placeholder():
     assert "truncated" in big["content"]
 
 
-def test_total_budget_keeps_user_and_assistant_over_tool():
-    # many tool rows would blow the budget; user/assistant entries must survive the trim
-    rows = [{"id": 1, "role": "user", "content": "关键问题", "timestamp": "t"}]
-    rows += [{"id": 2 + i, "role": "tool", "tool_name": "x", "content": "Z" * 500} for i in range(200)]
-    rows += [{"id": 999, "role": "assistant", "content": "关键答复", "timestamp": "t"}]
-    out = json.loads(canonicalize(rows, total_max=4000))
-    assert len(canonicalize(rows, total_max=4000)) <= 4000 + 50
-    roles = [e["role"] for e in out]
-    contents = [e.get("content") for e in out if e["role"] in ("user", "assistant")]
-    assert "关键问题" in contents and "关键答复" in contents   # high-priority kept
-    assert roles.count("tool") < 200                            # tools trimmed
+def test_only_tool_output_is_limited_others_full():
+    # a long user msg, a long final assistant reply, and long tool-call args must NOT be truncated
+    long = "甲" * 10000
+    rows = [
+        {"id": 1, "role": "user", "content": long, "timestamp": "t1"},
+        {"id": 2, "role": "assistant", "content": "", "timestamp": "t2",
+         "tool_calls": json.dumps([{"function": {"name": "t", "arguments": long}}])},
+        {"id": 3, "role": "assistant", "content": long, "timestamp": "t3"},
+        {"id": 4, "role": "tool", "content": long, "tool_name": "t", "timestamp": "t4"},
+    ]
+    out = json.loads(canonicalize(rows))  # default tool_output_max=2000
+    users = [e for e in out if e["role"] == "user"]
+    finals = [e for e in out if e["role"] == "assistant"]
+    tcs = [e for e in out if e["role"] == "tool_call"]
+    tools = [e for e in out if e["role"] == "tool"]
+    assert len(users[0]["content"]) == 10000          # user: full
+    assert len(finals[0]["content"]) == 10000         # final assistant: full
+    assert len(tcs[0]["args"]) == 10000               # tool-call args: full (no 300 cap)
+    assert len(tools[0]["content"]) <= 2000 + 40      # tool output: truncated at 2000
 
 
 def test_never_raises_on_garbage():
