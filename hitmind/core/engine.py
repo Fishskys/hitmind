@@ -1109,10 +1109,7 @@ class Engine:
             sid = r["session_id"]
             st = self.session_state(sid)
             src = self._session_source(sid, st_dir)
-            try:
-                total = int(src.count_turns_after(sid, int(st.get("cursor_id") or 0))) if src is not None else 0
-            except Exception:
-                total = 0
+            total = self._readiness(src, sid, int(st.get("cursor_id") or 0), max_turns)
             if total <= 0:
                 if st.get("committed"):  # sealed but nothing left -> drop the stale seal
                     self._touch_session(sid, committed=0, committed_at=None)
@@ -1300,6 +1297,30 @@ class Engine:
         except Exception:
             return True
 
+    def _readiness(self, src, session_id: str, cursor: int, max_turns: int) -> int:
+        """Live batch readiness derived from the cursor (no per-turn flag):
+          * ``0`` -> nothing unprocessed (no complete turn past the cursor);
+          * ``< max_turns`` -> that many COMPLETE turns sit in an open, unsealed tail;
+          * ``max_turns + 1`` -> a FULL batch (>= max_turns complete turns) is runnable.
+        Uses the cheap ``has_full_batch_after`` early-exit when the source provides it so a
+        long un-drained backlog doesn't force a full count on every idle tick."""
+        if src is None:
+            return 0
+        try:
+            hf = getattr(src, "has_full_batch_after", None)
+            if callable(hf):
+                if hf(session_id, cursor, max_turns):
+                    return max_turns + 1
+                c = getattr(src, "count_turns_after", None)
+                return int(c(session_id, cursor)) if callable(c) else 0
+            c = getattr(src, "count_turns_after", None)
+            if callable(c):
+                n = int(c(session_id, cursor))
+                return n if n < max_turns else max_turns + 1
+        except Exception:
+            return 0
+        return 0
+
     def _drain_session(self, session_id: str) -> dict:
         """Drain a session's queue now (ignore idle): all full N-turn batches, then — only if
         sealed — the sub-N tail. Used by flush_session (on_session_end) so a real session
@@ -1310,10 +1331,7 @@ class Engine:
         extracted = batches = 0
         while True:
             st = self.session_state(session_id)
-            try:
-                total = int(src.count_turns_after(session_id, int(st.get("cursor_id") or 0))) if src is not None else 0
-            except Exception:
-                total = 0
+            total = self._readiness(src, session_id, int(st.get("cursor_id") or 0), max_turns)
             if total <= 0:
                 break
             if total < max_turns and not st.get("committed"):
@@ -1353,11 +1371,9 @@ class Engine:
         N-turn batches plus the sub-N tail. No-op if there is nothing unprocessed."""
         st = self.session_state(session_id)
         cursor = int(st.get("cursor_id") or 0)
-        try:
-            counter = getattr(self.state_source, "count_turns_after", None)
-            pending = int(counter(session_id, cursor)) if callable(counter) else 0
-        except Exception:
-            pending = 0
+        st_dir = os.environ.get("HITMIND_STATE_DIR") or os.path.dirname(self.db_path)
+        src = self._session_source(session_id, st_dir)
+        pending = self._readiness(src, session_id, cursor, max(1, int(self.consolidate_every_turns)))
         if pending <= 0 and not st.get("committed"):
             return models.ok({"skipped": "no_pending"})
         # a real boundary = nothing more is coming: seal the tail, then drain everything

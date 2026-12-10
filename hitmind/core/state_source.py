@@ -23,6 +23,28 @@ def default_state_db(hermes_home: str | os.PathLike | None = None) -> Path:
     return home / "state.db"
 
 
+def _is_final_row(row: dict) -> bool:
+    """True if ``row`` is an Assistant-Final — the reply that closes a turn.
+
+    Deterministic via Hermes' standard ``finish_reason``: ``stop`` (or NULL, for legacy rows)
+    with real content and no tool_calls, excluding ``display_kind`` of ``failed_turn``/``hidden``.
+    Interim tool-driving assistant rows carry ``finish_reason='tool_calls'`` and are NOT final,
+    so they never close a turn.
+    """
+    if str(row.get("role") or "").strip().lower() != "assistant":
+        return False
+    fr = row.get("finish_reason")
+    if fr not in (None, "stop"):
+        return False
+    if row.get("display_kind") in ("failed_turn", "hidden"):
+        return False
+    tc = row.get("tool_calls")
+    if tc is not None and str(tc).strip() not in ("", "null"):
+        return False
+    return bool(str(row.get("content") or "").strip())
+
+
+
 class StateDBSource:
     """Read-only handle over a Hermes ``state.db``. Never writes to the host DB."""
 
@@ -97,21 +119,21 @@ class StateDBSource:
 
     def rows_after_turn_batch(self, session_id: str, after_id: int = 0, max_turns: int = 10,
                               page: int = 500) -> list[dict]:
-        """Real conversation rows forming the next batch of AT MOST ``max_turns`` user
-        turns, starting after rowid ``after_id`` — a turn-boundary batch window.
+        """First ``max_turns`` COMPLETE turns after rowid ``after_id`` (turn-boundary window).
 
-        Paged (``page`` rows at a time) so a heavy turn that fans out into hundreds of
-        assistant/tool rows is never truncated by a fixed row cap (the old ``limit=400``):
-        we keep reading until we have ``max_turns`` user turns or hit the end. A ``user``
-        row that would START the (``max_turns``+1)-th turn is EXCLUDED, so the batch cuts
-        on a turn boundary — that turn's assistant/tool rows are left for the next batch.
+        A "turn" = a user message through the Assistant-Final that closes it (see
+        :meth:`count_turns_after`). We include rows up to and INCLUDING the ``max_turns``-th
+        Assistant-Final; anything after it (rows of the next, still-open turn) is left for
+        the next batch, so a batch window always ends on a complete turn. Paged (``page``
+        rows at a time) so a heavy assistant/tool fan-out is never truncated by a row cap.
         """
         out: list[dict] = []
         turns = 0
         cursor = int(after_id)
         while True:
             rows = self._rows(
-                "SELECT id, role, content, timestamp FROM messages "
+                "SELECT id, role, content, timestamp, tool_calls, finish_reason, display_kind "
+                "FROM messages "
                 "WHERE session_id=? AND id>? AND active=1 "
                 "AND content NOT LIKE '[CONTEXT COMPACTION%' AND content NOT LIKE '[PRIOR CONTEXT%' "
                 "AND content NOT LIKE '[CONTEXT SUMMARY%' "
@@ -122,17 +144,60 @@ class StateDBSource:
                 break
             stop = False
             for r in rows:
-                is_user = (r.get("role") == "user") and (r.get("content") or "").strip()
-                if is_user:
+                out.append(r)
+                if _is_final_row(r):
+                    turns += 1
                     if turns >= max_turns:
                         stop = True
                         break
-                    turns += 1
-                out.append(r)
             if stop or len(rows) < page:
                 break
             cursor = int(rows[-1]["id"])
         return out
+
+    def count_turns_after(self, session_id: str, after_id: int = 0, *, up_to_id: int | None = None) -> int:
+        """How many COMPLETE turns are newer than ``after_id`` (and ``<= up_to_id`` if given).
+
+        A turn counts once its Assistant-Final lands (``role='assistant'`` with
+        ``finish_reason='stop'``, excluding ``display_kind`` failed/hidden, non-empty) — a user
+        message that never got a final reply is an incomplete turn and is NOT counted, so a
+        still-open last turn never inflates the ``consolidate_every_turns`` threshold or gets
+        sliced off mid-turn.
+        """
+        sql = (
+            "SELECT COUNT(*) c FROM messages WHERE session_id=? AND id>? AND active=1 "
+            "AND role='assistant' "
+            "AND (finish_reason IS NULL OR finish_reason='stop') "
+            "AND (display_kind IS NULL OR display_kind NOT IN ('failed_turn','hidden')) "
+            "AND TRIM(COALESCE(content,''))<>'' "
+            "AND (tool_calls IS NULL OR TRIM(tool_calls)='' OR tool_calls='null') "
+            "AND content NOT LIKE '[CONTEXT COMPACTION%' AND content NOT LIKE '[PRIOR CONTEXT%' "
+            "AND content NOT LIKE '[CONTEXT SUMMARY%'"
+        )
+        params: list = [session_id, after_id]
+        if up_to_id is not None:
+            sql += " AND id<=?"
+            params.append(int(up_to_id))
+        rows = self._rows(sql, params)
+        return int(rows[0]["c"]) if rows else 0
+
+    def has_full_batch_after(self, session_id: str, after_id: int = 0, n: int = 10) -> bool:
+        """True once at least ``n`` COMPLETE turns sit after ``after_id`` (cheap early-exit)."""
+        if n <= 1:
+            return self.count_turns_after(session_id, after_id) > 0
+        sql = (
+            "SELECT id FROM messages WHERE session_id=? AND id>? AND active=1 "
+            "AND role='assistant' "
+            "AND (finish_reason IS NULL OR finish_reason='stop') "
+            "AND (display_kind IS NULL OR display_kind NOT IN ('failed_turn','hidden')) "
+            "AND TRIM(COALESCE(content,''))<>'' "
+            "AND (tool_calls IS NULL OR TRIM(tool_calls)='' OR tool_calls='null') "
+            "AND content NOT LIKE '[CONTEXT COMPACTION%' AND content NOT LIKE '[PRIOR CONTEXT%' "
+            "AND content NOT LIKE '[CONTEXT SUMMARY%' "
+            "ORDER BY id LIMIT 1 OFFSET ?"
+        )
+        rows = self._rows(sql, [session_id, after_id, int(n) - 1])
+        return bool(rows)
 
     def count_after(self, session_id: str, after_id: int = 0) -> int:
         """How many real (non-summary) messages are newer than ``after_id``."""
@@ -171,20 +236,3 @@ class StateDBSource:
         )
         return out
 
-    def count_turns_after(self, session_id: str, after_id: int = 0) -> int:
-        """How many real *turns* (non-empty ``user`` messages) are newer than ``after_id``.
-
-        This is the correct unit for the chat-batch threshold: ``consolidate_every_turns``
-        is expressed in conversation TURNS, not raw transcript rows. A single turn fans out
-        into many assistant/tool rows (each tool call is its own row), so counting all rows
-        flags a batch after ~1 turn — far too eager. Counting user messages tracks the real
-        turn count. Compaction-summary rows are excluded (they are not chat content).
-        """
-        rows = self._rows(
-            "SELECT COUNT(*) c FROM messages WHERE session_id=? AND id>? AND active=1 "
-            "AND role='user' AND TRIM(COALESCE(content,''))<>'' "
-            "AND content NOT LIKE '[CONTEXT COMPACTION%' AND content NOT LIKE '[PRIOR CONTEXT%' "
-            "AND content NOT LIKE '[CONTEXT SUMMARY%'",
-            [session_id, after_id],
-        )
-        return int(rows[0]["c"]) if rows else 0

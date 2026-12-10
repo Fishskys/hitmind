@@ -89,7 +89,9 @@ class DaemonTurnStore:
                     role TEXT,
                     content TEXT,
                     active INTEGER NOT NULL DEFAULT 1,
-                    created_at TEXT
+                    created_at TEXT,
+                    finish_reason TEXT,
+                    display_kind TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_host_messages_sess ON host_messages(session_id, id);
                 CREATE TABLE IF NOT EXISTS host_summaries(
@@ -106,12 +108,20 @@ class DaemonTurnStore:
                 );
                 """
             )
+            # idempotent column adds for pre-existing DBs (turn-boundary signal columns)
+            for _col in ("finish_reason", "display_kind"):
+                try:
+                    self._conn.execute(f"ALTER TABLE host_messages ADD COLUMN {_col} TEXT")
+                except Exception:
+                    pass
 
-    def append(self, session_id: str, role: str, content: str) -> int:
+    def append(self, session_id: str, role: str, content: str,
+               finish_reason: str | None = None, display_kind: str | None = None) -> int:
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO host_messages(session_id, role, content, active) VALUES(?,?,?,1)",
-                (session_id, role or "user", content or ""),
+                "INSERT INTO host_messages(session_id, role, content, active, finish_reason, display_kind) "
+                "VALUES(?,?,?,1,?,?)",
+                (session_id, role or "user", content or "", finish_reason, display_kind),
             )
             return int(cur.lastrowid)
 
@@ -143,16 +153,16 @@ class DaemonTurnStore:
 
     def rows_after_turn_batch(self, session_id: str, after_id: int = 0, max_turns: int = 10,
                               page: int = 500) -> list[dict]:
-        """Next turn-boundary batch of at most ``max_turns`` user turns (paged, so a heavy
-        assistant/tool fan-out is never truncated by a row cap). Mirrors
-        ``StateDBSource.rows_after_turn_batch``."""
+        """First ``max_turns`` COMPLETE turns after ``after_id`` (turn-boundary window; mirrors
+        ``StateDBSource.rows_after_turn_batch``). A turn ends at its Assistant-Final; the window
+        includes rows up to and including the ``max_turns``-th final."""
         out: list[dict] = []
         turns = 0
         cursor = int(after_id)
         with self._lock:
             while True:
                 rows = self._conn.execute(
-                    "SELECT id, role, content FROM host_messages "
+                    "SELECT id, role, content, finish_reason, display_kind FROM host_messages "
                     "WHERE session_id=? AND id>? AND active=1 ORDER BY id LIMIT ?",
                     (session_id, cursor, page),
                 ).fetchall()
@@ -161,17 +171,31 @@ class DaemonTurnStore:
                 stop = False
                 for r in rows:
                     d = dict(r)
-                    is_user = (d.get("role") == "user") and (d.get("content") or "").strip()
-                    if is_user:
+                    out.append(d)
+                    if self._is_final(d):
+                        turns += 1
                         if turns >= max_turns:
                             stop = True
                             break
-                        turns += 1
-                    out.append(d)
                 if stop or len(rows) < page:
                     break
                 cursor = int(rows[-1]["id"])
         return out
+
+    @staticmethod
+    def _is_final(row: dict) -> bool:
+        """Assistant-Final detection for the DSH store (mirrors StateDBSource._is_final)."""
+        if str(row.get("role") or "").strip().lower() != "assistant":
+            return False
+        fr = row.get("finish_reason")
+        if fr not in (None, "stop"):
+            return False
+        if row.get("display_kind") in ("failed_turn", "hidden"):
+            return False
+        tc = row.get("tool_calls")
+        if tc is not None and str(tc).strip() not in ("", "null"):
+            return False
+        return bool(str(row.get("content") or "").strip())
 
     def count_after(self, session_id: str, after_id: int = 0) -> int:
         with self._lock:
@@ -201,16 +225,40 @@ class DaemonTurnStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def count_turns_after(self, session_id: str, after_id: int = 0) -> int:
-        """Real turns (non-empty ``user`` messages) newer than ``after_id`` — the chat-batch
-        threshold unit (matches StateDBSource.count_turns_after)."""
+    def count_turns_after(self, session_id: str, after_id: int = 0, *, up_to_id: int | None = None) -> int:
+        """COMPLETE turns (ending in an Assistant-Final) newer than ``after_id`` (and
+        ``<= up_to_id`` if given) — the chat-batch threshold unit (mirrors
+        ``StateDBSource.count_turns_after``)."""
+        sql = (
+            "SELECT COUNT(*) c FROM host_messages WHERE session_id=? AND id>? AND active=1 "
+            "AND role='assistant' "
+            "AND (finish_reason IS NULL OR finish_reason='stop') "
+            "AND (display_kind IS NULL OR display_kind NOT IN ('failed_turn','hidden')) "
+            "AND TRIM(COALESCE(content,''))<>''"
+        )
+        params: list = [session_id, after_id]
+        if up_to_id is not None:
+            sql += " AND id<=?"
+            params.append(int(up_to_id))
         with self._lock:
-            row = self._conn.execute(
-                "SELECT COUNT(*) c FROM host_messages WHERE session_id=? AND id>? AND active=1 "
-                "AND role='user' AND TRIM(COALESCE(content,''))<>''",
-                (session_id, after_id),
-            ).fetchone()
+            row = self._conn.execute(sql, params).fetchone()
         return int(row["c"]) if row else 0
+
+    def has_full_batch_after(self, session_id: str, after_id: int = 0, n: int = 10) -> bool:
+        """True once at least ``n`` COMPLETE turns sit after ``after_id`` (cheap early-exit)."""
+        if n <= 1:
+            return self.count_turns_after(session_id, after_id) > 0
+        sql = (
+            "SELECT id FROM host_messages WHERE session_id=? AND id>? AND active=1 "
+            "AND role='assistant' "
+            "AND (finish_reason IS NULL OR finish_reason='stop') "
+            "AND (display_kind IS NULL OR display_kind NOT IN ('failed_turn','hidden')) "
+            "AND TRIM(COALESCE(content,''))<>'' "
+            "ORDER BY id LIMIT 1 OFFSET ?"
+        )
+        with self._lock:
+            row = self._conn.execute(sql, (session_id, after_id, int(n) - 1)).fetchone()
+        return row is not None
 
     def close(self):
         try:
