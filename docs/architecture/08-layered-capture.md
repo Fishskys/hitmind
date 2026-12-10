@@ -10,7 +10,7 @@
 原文/转录     宿主 state.db（messages）—— 外部、可选的"尽力而为"来源，非 HitMind 的一层
                  │  work：压缩时只读取"累积压缩摘要"；chat：按游标读取"未处理轮次"
                  ▼
-L1 episode    一个 session 一条（session_id 唯一）；work 存压缩摘要，chat 存窗口批次(range)
+L1 episode    每个 session 多行（每批/每次压缩一行）；work 存压缩摘要+规范化消息，chat 存窗口批次(range)+规范化消息
                  │  抽取记忆
                  ▼
 L2 memory     最终记忆（kind ∈ persona/fact/event/procedure），episode_id 指回 L1
@@ -25,7 +25,7 @@ L2 memory     最终记忆（kind ∈ persona/fact/event/procedure），episode_
 ## 2. 两条捕获路径
 
 ### A. work 模式 —— 压缩驱动（first vs delta）
-`post_compaction` 钩子 → 读该 session 最新累积摘要 `S_new` → upsert episode（revision+1，summary 原位替换）→ LLM：`prev=None` 全抽 / `prev=S_old` 只抽增量 → 写 memories（挂 `episode_id`）。
+`post_compaction` 钩子 → 读该 session 最新累积摘要 `S_new` → **新增一条 episode 行**（存 summary + 从 state.db 读到的规范化原始消息 `message`）→ LLM：与**上一条 compaction 摘要**比，`prev=None` 全抽 / 否则只抽增量 → 写 memories（挂 `episode_id`）。
 > 为什么 delta：宿主摘要是**累积 + 预算内滚动**（有损），整体重抽会重复；比"这次 vs 上次"只抽增量。
 
 ### B. chat 模式 —— 游标 + 静默封口（满批随时抽、尾巴静默后封口抽）
@@ -45,7 +45,7 @@ on_session_end → flush_session：立即封口 + 就地排空（不留尾巴）
 - **多批封存无单标志**：满 N 轮的批次随对话推进、可累积任意多个（cursor 之后都是待抽的满批）；用 `cursor_id + committed/committed_at` 表示，不再依赖单一 `pending_batch`。
 - **短会话也能进记忆**：不足一批的尾巴在静默满 `chat_quiet_seconds`（默认 3600s）后自动封口抽取——这是相对旧模型的**关键变化**。
 - **不遗漏**：游标只进不退；成功才推进；`on_session_end` 立即封口+排空兜底；读取用稳定 `id` 作锚并按**回合边界**分页读取（不再有固定 400 行上限，重工具扇出不被截断）。
-- **不重复**：游标之后才处理 + 成功才前进 + `remember` 写闸门去重 + `add_episode` 一 session 一行。
+- **不重复**：游标之后才处理 + 成功才前进 + `remember` 写闸门去重 + 每批/每次压缩各成一个独立 episode 行。
 - **一次 LLM = 一个批次**：单批 = 一段回合边界窗口；topic/review 则每簇/每对候选各一次（见 #3）。
 - **空闲判定**：`now - last_activity >= idle_consolidate_seconds`（默认 300s；0=关闭闲时整理）。
 
@@ -59,19 +59,20 @@ on_session_end → flush_session：立即封口 + 就地排空（不留尾巴）
 
 Topic 聚类定稿的拉取式双阈值逻辑见 [05 #3](05-topic-clustering.md)。
 
-## 4. `episodes` 表（一 session 一行）
+## 4. `episodes` 表（每 session 多行：每个批次 / 每次压缩各一行）
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `id` | TEXT PK | `ep_<ULID>` |
 | `agent_id` / `scope` | TEXT | provenance / 共享域 |
-| `session_id` | TEXT UNIQUE | 一 session 一行；work 首次压缩判定依据 |
+| `session_id` | TEXT（索引） | 每 session **多行**（chat 每批一行、work 每次压缩一行）；不再唯一 |
 | `mode` | TEXT | work / chat |
 | `trigger` | TEXT | compaction / chat_batch / manual |
-| `summary` | TEXT | work=最新累积摘要；chat=""（窗口无摘要） |
+| `summary` | TEXT | work=该次压缩摘要；chat=""（窗口无摘要） |
+| `message` | TEXT(JSON) | **规范化原始消息快照**（chat 与 work 都存）：user 消息、assistant 最终回复、有价值的工具调用(name+args)/工具结果、seq 顺序、原始 id、时间戳；不含系统提示词/内部元数据/超大工具输出 |
 | `summary_kind` | TEXT | compaction / window |
 | `message_id_range` | TEXT(JSON) | 处理的 state.db 消息 id 范围 `[first,last]`（chat 窗口用） |
-| `revision` | INTEGER | 每次压缩/批次 +1 |
+| `revision` | INTEGER | 信息性（每条自成一行的批次/压缩，默认 1） |
 | `status` | TEXT | active / archived / expired |
 | `created_at` / `updated_at` | TEXT | 建立 / 最近更新 |
 | `valid_until` | TEXT | updated_at + `episode_ttl_days`；到期**物理删除** |
