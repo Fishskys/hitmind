@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import json
 
-TOOL_OUTPUT_MAX = 2000  # chars; longer / binary tool results become a short placeholder
+TOOL_OUTPUT_MAX = 800          # chars per tool result; longer / binary -> short placeholder
+TOTAL_MAX = 131072             # chars for the whole JSON snapshot; trimmed if exceeded
+_ROLE_PRIO = {"user": 0, "assistant": 1, "tool_call": 2, "tool": 3}
 
 
 def _tool_calls_of(row: dict) -> list[tuple[str, str]]:
@@ -47,9 +49,13 @@ def _is_binary(s: str) -> bool:
     return "\x00" in s
 
 
-def canonicalize(rows, *, tool_output_max: int = TOOL_OUTPUT_MAX) -> str:
+def canonicalize(rows, *, tool_output_max: int = TOOL_OUTPUT_MAX, total_max: int = TOTAL_MAX) -> str:
     """Return a JSON array (string) of canonical entries for ``rows`` (list of dicts with
-    id/role/content and optional timestamp/tool_name/tool_calls). Never raises."""
+    id/role/content and optional timestamp/tool_name/tool_calls). Never raises.
+
+    The result is bounded to ``total_max`` chars: when over budget, keep entries by priority
+    (user > assistant > tool_call > tool), so long tool-heavy sessions never store multi-MB
+    snapshots."""
     out: list[dict] = []
     seq = 0
     for r in rows or []:
@@ -92,6 +98,22 @@ def canonicalize(rows, *, tool_output_max: int = TOOL_OUTPUT_MAX) -> str:
         except Exception:
             continue
     try:
-        return json.dumps(out, ensure_ascii=False)
+        full = json.dumps(out, ensure_ascii=False)
+    except Exception:
+        return "[]"
+    if len(full) <= total_max:
+        return full
+    # over budget: keep by priority (user/assistant/tool_call before tool), newest-first ties
+    budget = total_max
+    kept: list[dict] = []
+    ordered = sorted(out, key=lambda e: (_ROLE_PRIO.get(e["role"], 4), -e["seq"]))
+    for e in ordered:
+        s = len(json.dumps(e, ensure_ascii=False)) + 1
+        if s <= budget:
+            kept.append(e)
+            budget -= s
+    kept.sort(key=lambda e: e["seq"])
+    try:
+        return json.dumps(kept, ensure_ascii=False)
     except Exception:
         return "[]"

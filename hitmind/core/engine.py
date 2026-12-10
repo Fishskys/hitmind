@@ -933,10 +933,11 @@ class Engine:
         """
         if not (session_id or "").strip() or not (summary or "").strip():
             return models.ok({"skipped": "missing_session_or_summary"})
-        prev_summary = self._prev_compaction_summary(session_id)
-        message = self._canonical_message(session_id)
+        prev_summary, last_mid = self._prev_compaction(session_id)
+        message, first_id, last_id = self._canonical_message(session_id, after_id=last_mid)
         ep = self.add_episode(summary, session_id=session_id, mode=mode, trigger="compaction",
-                              message=message)["data"]
+                              message=message,
+                              message_id_range=[first_id, last_id] if first_id else None)["data"]
         eid = ep["id"]
         if getattr(self._llm, "ok", False) is not True:
             logger.debug("ingest_compaction session=%s skipped=no_llm", session_id)
@@ -961,33 +962,48 @@ class Engine:
         return models.ok({"episode_id": eid, "revision": ep["revision"], "memories": created,
                           "first": prev_summary is None, "mode": mode})
 
-    def _prev_compaction_summary(self, session_id: str) -> str | None:
-        """The most recent compaction summary for a session (ignores chat-window episodes,
-        whose summary is empty, so chat batches no longer corrupt the delta baseline)."""
+    def _prev_compaction(self, session_id: str) -> tuple[str | None, int]:
+        """The most recent compaction episode's summary + the max message id it already covers.
+        Ignores chat-window episodes (empty summary) so chat batches never corrupt the delta
+        baseline, and lets work store only the INCREMENTAL message slice (no history re-store)."""
         row = self.conn.execute(
-            "SELECT summary FROM episodes WHERE session_id=? AND summary_kind='compaction' "
-            "AND TRIM(COALESCE(summary,''))<>'' ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            "SELECT summary, message_id_range FROM episodes WHERE session_id=? "
+            "AND summary_kind='compaction' AND TRIM(COALESCE(summary,''))<>'' "
+            "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
             (session_id,),
         ).fetchone()
-        return row["summary"] if row else None
+        if not row:
+            return None, 0
+        last_mid = 0
+        try:
+            rng = json.loads(row["message_id_range"]) if row["message_id_range"] else None
+            if isinstance(rng, list) and len(rng) == 2:
+                last_mid = int(rng[1])
+        except Exception:
+            last_mid = 0
+        return row["summary"], last_mid
 
-    def _canonical_message(self, session_id: str) -> str | None:
+    def _canonical_message(self, session_id: str, *, after_id: int = 0):
         """Normalized raw-message snapshot (JSON) for the episode ``message`` field, read from
-        state.db INCLUDING soft-archived rows. Best-effort: None if unavailable."""
+        state.db for messages with id > after_id (INCLUDING soft-archived rows). Returns
+        ``(message_json_or_None, first_id, last_id)``. Best-effort."""
         getter = getattr(self.state_source, "messages_for_session", None)
         if not callable(getter):
-            return None
+            return None, None, None
         try:
-            rows = getter(session_id)
+            rows = getter(session_id, after_id=after_id)
         except Exception:
-            return None
+            return None, None, None
         if not rows:
-            return None
+            return None, None, None
         try:
             from .canonical import canonicalize
-            return canonicalize(rows)
+            msg = canonicalize(rows)
         except Exception:
-            return None
+            return None, None, None
+        first_id = int(rows[0]["id"])
+        last_id = int(rows[-1]["id"])
+        return msg, first_id, last_id
 
     # -- chat batch pipeline (cursor-based; busy submit vs idle process) ----
     def session_state(self, session_id: str) -> dict:

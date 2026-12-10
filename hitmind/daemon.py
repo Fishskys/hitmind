@@ -191,13 +191,14 @@ class DaemonTurnStore:
             ).fetchone()
         return int(row["id"]) if row else None
 
-    def messages_for_session(self, session_id: str, *, max_rows: int = 4000) -> list[dict]:
-        """All messages of a session (incl. inactive) for building a normalized episode message."""
+    def messages_for_session(self, session_id: str, *, after_id: int = 0,
+                             max_rows: int = 4000) -> list[dict]:
+        """Messages of a session with ``id > after_id`` (incl. inactive) for an episode message."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, role, content FROM host_messages WHERE session_id=? "
+                "SELECT id, role, content FROM host_messages WHERE session_id=? AND id>? "
                 "ORDER BY id LIMIT ?",
-                (session_id, max_rows),
+                (session_id, int(after_id), max_rows),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -472,14 +473,11 @@ class Daemon:
 
         self.store.set_summary(sid, summary)
         eng = self.worker
-        msg_rows = self.store.messages_for_session(sid)
-        try:
-            from .core.canonical import canonicalize
-            message = canonicalize(msg_rows) if msg_rows else None
-        except Exception:
-            message = None
+        _, last_mid = eng._prev_compaction(sid)
+        message, first_id, last_id = eng._canonical_message(sid, after_id=last_mid)
         ep = eng.add_episode(summary, session_id=sid, mode=mode, trigger="compaction",
-                             message=message)["data"]
+                             message=message,
+                             message_id_range=[first_id, last_id] if first_id else None)["data"]
         eid = ep["id"]
         rev = ep.get("revision")
 

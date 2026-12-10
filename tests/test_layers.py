@@ -89,3 +89,37 @@ def test_add_episode_inserts_distinct_rows():
     assert a != b
     assert e.list_episodes(session_id="s")["data"]["count"] == 2
     e.close()
+
+
+class _Src:
+    """Transcript source: rows list; exposes messages_for_session(after_id) like StateDBSource."""
+    def __init__(self, rows):
+        self.rows = rows
+    def messages_for_session(self, session_id, *, after_id=0, max_rows=4000):
+        return [r for r in self.rows if r["id"] > after_id][:max_rows]
+
+
+def test_work_message_is_incremental_not_history_replay():
+    """A later compaction stores ONLY the new messages (id > previous episode's last id),
+    not the whole history again."""
+    e = _eng()
+    e._llm = _FakeLLM([])
+    e.state_source = _Src([
+        {"id": 1, "role": "user", "content": "第一段"},
+        {"id": 2, "role": "assistant", "content": "回复一"},
+    ])
+    e.ingest_compaction("s", "摘要1")
+    # more messages arrive
+    e.state_source.rows += [
+        {"id": 3, "role": "user", "content": "第二段"},
+        {"id": 4, "role": "assistant", "content": "回复二"},
+    ]
+    e.ingest_compaction("s", "摘要2")
+    eps = e.list_episodes(session_id="s")["data"]["items"]
+    # newest first: 摘要2 row
+    ep2 = [x for x in eps if x["summary"] == "摘要2"][0]
+    import json
+    ids2 = [m["id"] for m in json.loads(ep2["message"])]
+    assert set(ids2) <= {3, 4}            # only the incremental slice, no replay of 1..2
+    assert json.loads(ep2["message_id_range"]) == [3, 4]
+    e.close()
