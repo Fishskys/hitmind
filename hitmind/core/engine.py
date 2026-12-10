@@ -855,23 +855,21 @@ class Engine:
         except Exception:
             pass
 
-    # -- episodes (L1 layer: ONE row per session) --------------------------
+    # -- episodes (L1 layer: MANY rows per session) ------------------------
     @_locked
     def add_episode(self, summary: str, *, session_id: str, mode: str = "chat",
                     trigger: str = "compaction", scope: str = "shared",
                     status: str = "active", ttl_days: int | None = None,
                     summary_kind: str = "compaction",
+                    message: str | None = None,
                     message_id_range: list[int] | None = None,
                     allow_empty: bool = False) -> dict:
-        """Upsert the episode for ``session_id`` (one episode per session).
-
-        - new session  -> INSERT, revision=1, created_at=updated_at=now
-        - same session -> UPDATE summary, revision+1, updated_at=now
-          (work: the Hermes cumulative summary replaces the stored one in-place;
-           chat: a window batch updates the message range and may re-use the row)
+        """Insert a NEW episode row for ``session_id`` (many episodes per session — one per
+        chat batch / per compaction event; no upsert, no cross-overwrite).
 
         ``summary`` is the Hermes compaction summary (work) or "" for a chat window.
-        ``valid_until`` = updated_at + episode_ttl_days; expiry physically deletes it.
+        ``message`` is the canonicalized raw-messages JSON carried for durability (chat & work).
+        ``valid_until`` = now + episode_ttl_days; expiry physically deletes the row.
         """
         if not (session_id or "").strip():
             raise models.HitMindError(models.INVALID_ARGUMENT, "episode needs session_id")
@@ -882,30 +880,17 @@ class Engine:
         valid_until = lifecycle_mod._iso_seconds(
             lifecycle_mod.now_tz(self.tz_hours) + timedelta(days=days), self.tz_hours) if days else None
         rng = json.dumps(message_id_range) if message_id_range else None
-        prev = self.last_episode(session_id)
+        eid = "ep_" + _new_id()[2:]
         with write_tx(self.conn) as cur:
-            if prev is None:
-                eid = "ep_" + _new_id()[2:]
-                cur.execute(
-                    """INSERT INTO episodes(id, agent_id, scope, session_id, mode, trigger,
-                       summary, summary_kind, message_id_range, revision, status,
-                       created_at, updated_at, valid_until)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (eid, self.agent_id, scope, session_id, mode, trigger,
-                     (summary or "").strip(), summary_kind, rng, 1, status, now, now, valid_until),
-                )
-                rev = 1
-            else:
-                eid = prev["id"]
-                rev = int(prev["revision"]) + 1
-                cur.execute(
-                    "UPDATE episodes SET summary=?, summary_kind=?, message_id_range=?, "
-                    "revision=?, mode=?, trigger=?, status=?, updated_at=?, valid_until=? "
-                    "WHERE id=?",
-                    ((summary or "").strip(), summary_kind, rng, rev, mode, trigger,
-                     status, now, valid_until, eid),
-                )
-        return models.ok({"id": eid, "revision": rev, "valid_until": valid_until})
+            cur.execute(
+                "INSERT INTO episodes(id, agent_id, scope, session_id, mode, trigger, "
+                "summary, message, summary_kind, message_id_range, revision, status, "
+                "created_at, updated_at, valid_until) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (eid, self.agent_id, scope, session_id, mode, trigger,
+                 (summary or "").strip(), message, summary_kind, rng, 1, status,
+                 now, now, valid_until),
+            )
+        return models.ok({"id": eid, "revision": 1, "valid_until": valid_until})
 
     @_locked
     def get_episode(self, id: str) -> dict:
@@ -917,7 +902,8 @@ class Engine:
     @_locked
     def last_episode(self, session_id: str) -> dict | None:
         row = self.conn.execute(
-            "SELECT * FROM episodes WHERE session_id=? LIMIT 1", (session_id,)
+            "SELECT * FROM episodes WHERE session_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            (session_id,),
         ).fetchone()
         return dict(row) if row else None
 
@@ -929,27 +915,28 @@ class Engine:
         if session_id:
             q += " WHERE session_id=?"
             p.append(session_id)
-        q += " ORDER BY updated_at DESC LIMIT ?"
+        q += " ORDER BY updated_at DESC, rowid DESC LIMIT ?"
         p.append(max(1, min(int(limit), 500)))
         rows = self.conn.execute(q, p).fetchall()
         return models.ok({"items": [dict(r) for r in rows], "count": len(rows)})
 
     @_locked
     def ingest_compaction(self, session_id: str, summary: str, *, mode: str = "work") -> dict:
-        """Compaction-driven capture (one episode per session, revisioned).
+        """Compaction-driven capture (one episode NEW row per compaction event).
 
-        1) upsert the episode: store the Hermes cumulative ``summary`` verbatim,
-           bump ``revision`` (same row per session_id);
-        2) compare to the SAME session's previous summary:
-           - first compaction (revision was 0/none) -> extract memories directly;
+        1) insert a new episode row storing the Hermes cumulative ``summary`` verbatim
+           (plus a normalized raw-message snapshot), revision=1;
+        2) compare to the SAME session's PREVIOUS COMPACTION summary:
+           - first compaction -> extract memories directly;
            - otherwise ONLY what changed vs the previous summary;
         3) LLM returns 0..k memories; topic clustering groups repeats.
         """
         if not (session_id or "").strip() or not (summary or "").strip():
             return models.ok({"skipped": "missing_session_or_summary"})
-        prev = self.last_episode(session_id)
-        prev_summary = prev["summary"] if prev else None
-        ep = self.add_episode(summary, session_id=session_id, mode=mode, trigger="compaction")["data"]
+        prev_summary = self._prev_compaction_summary(session_id)
+        message = self._canonical_message(session_id)
+        ep = self.add_episode(summary, session_id=session_id, mode=mode, trigger="compaction",
+                              message=message)["data"]
         eid = ep["id"]
         if getattr(self._llm, "ok", False) is not True:
             logger.debug("ingest_compaction session=%s skipped=no_llm", session_id)
@@ -969,10 +956,38 @@ class Engine:
             self.remember(content, kind, title=(mem.get("title") or None),
                           source="consolidate", episode_id=eid)
             created += 1
-        logger.info("ingest_compaction session=%s revision=%s first=%s mode=%s memories=%d",
-                    session_id, ep["revision"], prev_summary is None, mode, created)
+        logger.info("ingest_compaction session=%s first=%s mode=%s memories=%d",
+                    session_id, prev_summary is None, mode, created)
         return models.ok({"episode_id": eid, "revision": ep["revision"], "memories": created,
                           "first": prev_summary is None, "mode": mode})
+
+    def _prev_compaction_summary(self, session_id: str) -> str | None:
+        """The most recent compaction summary for a session (ignores chat-window episodes,
+        whose summary is empty, so chat batches no longer corrupt the delta baseline)."""
+        row = self.conn.execute(
+            "SELECT summary FROM episodes WHERE session_id=? AND summary_kind='compaction' "
+            "AND TRIM(COALESCE(summary,''))<>'' ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        return row["summary"] if row else None
+
+    def _canonical_message(self, session_id: str) -> str | None:
+        """Normalized raw-message snapshot (JSON) for the episode ``message`` field, read from
+        state.db INCLUDING soft-archived rows. Best-effort: None if unavailable."""
+        getter = getattr(self.state_source, "messages_for_session", None)
+        if not callable(getter):
+            return None
+        try:
+            rows = getter(session_id)
+        except Exception:
+            return None
+        if not rows:
+            return None
+        try:
+            from .canonical import canonicalize
+            return canonicalize(rows)
+        except Exception:
+            return None
 
     # -- chat batch pipeline (cursor-based; busy submit vs idle process) ----
     def session_state(self, session_id: str) -> dict:
@@ -1200,8 +1215,14 @@ class Engine:
                 return gave_up
             return models.ok({"skipped": "llm_failed", "committed": False})
         first_id = int(msgs[0]["id"])
+        try:
+            from .canonical import canonicalize
+            batch_message = canonicalize(msgs)
+        except Exception:
+            batch_message = None
         ep = self.add_episode("", session_id=session_id, mode="chat", trigger="chat_batch",
-                              summary_kind="window", message_id_range=[first_id, last_id],
+                              summary_kind="window", message=batch_message,
+                              message_id_range=[first_id, last_id],
                               allow_empty=True)["data"]
         created = 0
         for mem in (verdict.get("memories") or []):

@@ -191,6 +191,16 @@ class DaemonTurnStore:
             ).fetchone()
         return int(row["id"]) if row else None
 
+    def messages_for_session(self, session_id: str, *, max_rows: int = 4000) -> list[dict]:
+        """All messages of a session (incl. inactive) for building a normalized episode message."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, role, content FROM host_messages WHERE session_id=? "
+                "ORDER BY id LIMIT ?",
+                (session_id, max_rows),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def count_turns_after(self, session_id: str, after_id: int = 0) -> int:
         """Real turns (non-empty ``user`` messages) newer than ``after_id`` — the chat-batch
         threshold unit (matches StateDBSource.count_turns_after)."""
@@ -462,7 +472,14 @@ class Daemon:
 
         self.store.set_summary(sid, summary)
         eng = self.worker
-        ep = eng.add_episode(summary, session_id=sid, mode=mode, trigger="compaction")["data"]
+        msg_rows = self.store.messages_for_session(sid)
+        try:
+            from .core.canonical import canonicalize
+            message = canonicalize(msg_rows) if msg_rows else None
+        except Exception:
+            message = None
+        ep = eng.add_episode(summary, session_id=sid, mode=mode, trigger="compaction",
+                             message=message)["data"]
         eid = ep["id"]
         rev = ep.get("revision")
 

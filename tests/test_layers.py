@@ -1,4 +1,5 @@
-"""Compaction-driven capture: ONE episode per session (revisioned); delta extraction."""
+"""Compaction-driven capture: MANY episodes per session (one per compaction event);
+delta extraction compares against the previous COMPACTION summary."""
 
 import tempfile
 
@@ -34,16 +35,20 @@ def test_first_compaction_extracts_all():
     e.close()
 
 
-def test_second_compaction_same_row_bumps_revision_and_deltas():
+def test_second_compaction_new_row_and_deltas_against_prev_compaction():
     e = _eng()
     e._llm = _FakeLLM([{"kind": "fact", "content": "采用分层记忆架构"}])
     e.ingest_compaction("sess-A", S1)
     r = e.ingest_compaction("sess-A", S2)["data"]
-    assert r["first"] is False and r["revision"] == 2
-    assert e._llm.calls[-1][1] == S1  # delta compares against previous summary
-    # STILL one episode row for the session, summary replaced in place
+    assert r["first"] is False and r["revision"] == 1
+    assert e._llm.calls[-1][1] == S1  # delta compares against the previous COMPACTION summary
+    # MANY episodes per session: a new row per compaction event, no overwrite
     eps = e.list_episodes(session_id="sess-A")["data"]["items"]
-    assert len(eps) == 1 and eps[0]["summary"] == S2 and eps[0]["revision"] == 2
+    assert len(eps) == 2
+    summaries = [x["summary"] for x in eps]
+    assert S1 in summaries and S2 in summaries
+    # the newest row (list is updated_at DESC) is S2
+    assert eps[0]["summary"] == S2
     e.close()
 
 
@@ -74,4 +79,13 @@ def test_episode_ttl_is_physical_delete():
     e._expire_due()
     assert e.list_episodes()["data"]["count"] == 0
     assert e.get(mid)["data"]["memory"]["episode_id"] is None
+    e.close()
+
+
+def test_add_episode_inserts_distinct_rows():
+    e = _eng()
+    a = e.add_episode("A", session_id="s", trigger="compaction")["data"]["id"]
+    b = e.add_episode("B", session_id="s", trigger="compaction")["data"]["id"]
+    assert a != b
+    assert e.list_episodes(session_id="s")["data"]["count"] == 2
     e.close()
