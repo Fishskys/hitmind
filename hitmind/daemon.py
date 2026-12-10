@@ -191,14 +191,13 @@ class DaemonTurnStore:
             ).fetchone()
         return int(row["id"]) if row else None
 
-    def messages_for_session(self, session_id: str, *, after_id: int = 0,
-                             max_rows: int = 4000) -> list[dict]:
+    def messages_for_session(self, session_id: str, *, after_id: int = 0) -> list[dict]:
         """Messages of a session with ``id > after_id`` (incl. inactive) for an episode message."""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, role, content FROM host_messages WHERE session_id=? AND id>? "
-                "ORDER BY id LIMIT ?",
-                (session_id, int(after_id), max_rows),
+                "ORDER BY id",
+                (session_id, int(after_id)),
             ).fetchall()
         return [dict(r) for r in rows]
 

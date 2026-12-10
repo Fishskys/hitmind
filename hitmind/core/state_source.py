@@ -156,18 +156,18 @@ class StateDBSource:
         )
         return int(rows[0]["id"]) if rows else None
 
-    def messages_for_session(self, session_id: str, *, after_id: int = 0,
-                             max_rows: int = 4000) -> list[dict]:
+    def messages_for_session(self, session_id: str, *, after_id: int = 0) -> list[dict]:
         """Real messages of a session with ``id > after_id`` INCLUDING soft-archived
         (``active=0``) rows and EXCLUDING compaction-summary rows — a normalized episode
-        ``message`` slice (incremental via ``after_id`` so work doesn't re-store history)."""
+        ``message`` slice (incremental via ``after_id``). No row cap (only tool OUTPUT is
+        truncated by the canonicalizer)."""
         out = self._rows(
             "SELECT id, role, content, tool_name, tool_calls, timestamp FROM messages "
             "WHERE session_id=? AND id>? "
             "AND content NOT LIKE '[CONTEXT COMPACTION%' AND content NOT LIKE '[PRIOR CONTEXT%' "
             "AND content NOT LIKE '[CONTEXT SUMMARY%' "
-            "ORDER BY id LIMIT ?",
-            [session_id, int(after_id), max_rows],
+            "ORDER BY id",
+            [session_id, int(after_id)],
         )
         return out
 
