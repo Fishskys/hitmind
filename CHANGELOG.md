@@ -2,7 +2,9 @@
 
 本文件记录 HitMind 的版本变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。条目按版本倒序排列，每类变更按 Added / Changed / Deprecated / Removed / Fixed / Security 归类。
 
-## [Unreleased]
+## [0.3.1] - 2026-12-14
+
+0.3.1 是 0.3.0 的补丁：抽取/聚类/复核提示词精简重写、Hermes 会话边界钩子修正（on_session_finalize），以及 0.3.0 后的文档对齐。
 
 ### Changed
 - **提示词精简重写（记忆抽取 / 聚类定稿 / 复核）**：`adapters/hermes/llm.py` 的五个常量（`_SYS`/`_SEG_SYS`/`_DELTA_SYS`/`_MSG_SYS`/`_REVIEW_SYS`）改为更短、更明确的指令版（同义合并、只提新增或状态变化、按"同一具体事物"判 same_matter 等），JSON 输出结构与接口签名不变；`HostClusterLLM._sys()` 的共用后缀改为「约束」块（kind 分类定义 / 准入 / 原子化与自包含），`memory_max_chars>0` 时追加长度句、否则用短表达句。
@@ -113,7 +115,8 @@ DSH（DeepSeek Harness）原生插件首次发布（npm），并把配置与工�
 - 接口与配置：Hermes 原生绑定 + MCP（stdio）；桌面配置页全量参数化；JSON 记忆导出 / 导入。
 - 工程保障：外部调用（LLM / embedding / rerank）超时与连续失败熔断、自动降级；提交前敏感信息检查（pre-commit）。
 
-[Unreleased]: https://github.com/Fishskys/hitmind/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Fishskys/hitmind/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/Fishskys/hitmind/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Fishskys/hitmind/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Fishskys/hitmind/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Fishskys/hitmind/compare/v0.1.3...v0.2.0
