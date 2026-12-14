@@ -369,6 +369,24 @@ class HitMindMemoryProvider(MemoryProvider):  # type: ignore[misc]
 
         threading.Thread(target=_flush, daemon=True).start()
 
+    def on_session_finalize(self, session_id: str = "", **kwargs: Any) -> None:
+        """Real session boundary (Hermes ``on_session_finalize``: /new, /reset, compaction,
+        shutdown): flush any pending chat batch (process its tail even if the session never
+        went idle). Best-effort, off-thread."""
+        if self._engine is None or self._agent_context in self._skip_contexts or self._mode != "chat":
+            return
+        sid = session_id or self._session_id
+        if not sid:
+            return
+
+        def _flush():
+            try:
+                self._engine.flush_session(sid)
+            except Exception as exc:
+                logger.warning("session-finalize flush failed: %s", exc)
+
+        threading.Thread(target=_flush, daemon=True).start()
+
     def on_post_compaction(self, session_id: str = "", old_session_id: str = "",
                            kind: str | None = None, reason: str | None = None,
                            before_tokens=None, after_tokens=None,
@@ -492,9 +510,11 @@ def register(ctx) -> None:
         except Exception as exc:  # pragma: no cover - non-fatal
             logger.debug("post_compaction hook registration skipped: %s", exc)
         # chat: flush a pending batch at a real session boundary (tail safety).
+        # NOTE: Hermes' on_session_end plugin hook fires at the END OF EVERY TURN (not a
+        # session boundary) — the real boundary hook is on_session_finalize.
         try:
-            ctx.register_hook("on_session_end", provider.on_session_end)
+            ctx.register_hook("on_session_finalize", provider.on_session_finalize)
         except Exception as exc:  # pragma: no cover - non-fatal
-            logger.debug("on_session_end hook registration skipped: %s", exc)
+            logger.debug("on_session_finalize hook registration skipped: %s", exc)
     except Exception as exc:  # pragma: no cover
         logger.warning("register failed: %s", exc)

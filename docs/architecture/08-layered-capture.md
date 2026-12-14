@@ -40,11 +40,11 @@ sync_turn（热路径，零 LLM）：note_activity(session)
    · 逐批排空：process_chat_batch 取“从 cursor 起、以 Assistant-Final 收尾的 ≤N 个完整回合”的窗口 → 一次 LLM
        成功（含 0 条）→ add_episode(window) + remember×k → 推进 cursor；排空且尾巴已消费则清封口
        失败/无LLM     → 保留 cursor，fails+1（冷却后重试）
-on_session_end → flush_session：立即封口 + 就地排空（不留尾巴）
+on_session_finalize → flush_session：立即封口 + 就地排空（不留尾巴）
 ```
 - **多批封存无单标志**：满 N 轮的批次随对话推进、可累积任意多个（cursor 之后都是待抽的满批）；用 `cursor_id + committed/committed_at` 表示，不再依赖单一 `pending_batch`。
 - **短会话也能进记忆**：不足一批的尾巴在静默满 `chat_quiet_seconds`（默认 3600s）后自动封口抽取——这是相对旧模型的**关键变化**。
-- **不遗漏**：游标只进不退；成功才推进；`on_session_end` 立即封口+排空兜底；读取用稳定 `id` 作锚并按**回合边界**分页读取（不再有固定 400 行上限，重工具扇出不被截断）。
+- **不遗漏**：游标只进不退；成功才推进；`on_session_finalize` 立即封口+排空兜底；读取用稳定 `id` 作锚并按**回合边界**分页读取（不再有固定 400 行上限，重工具扇出不被截断）。
 - **不重复**：游标之后才处理 + 成功才前进 + `remember` 写闸门去重 + 每批/每次压缩各成一个独立 episode 行。
 - **一次 LLM = 一个批次**：单批 = 一段回合边界窗口；topic/review 则每簇/每对候选各一次（见 #3）。
 - **空闲判定**：`now - last_activity >= idle_consolidate_seconds`（默认 300s；0=关闭闲时整理）。

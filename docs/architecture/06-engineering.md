@@ -130,7 +130,7 @@ Core 是嵌入式 Python 库，可被宿主进程直接 import。按宿主能力
 |---|---|---|
 | 消息根本没被捕获 | `sync_turn skip capture sid= role=user len= user_min=`（DEBUG） | 捕获门只挡「非真实 user 回合 / 机器信封 / `skip_contexts`」；长度门槛已移到抽取层、不再拦截捕获。|
 | 没到触发线 | `note_activity sid= cursor= unprocessed= threshold= pending=`（DEBUG，旧版）/ `chat_batch pass ... deferred= batches=`（INFO） | 看未处理完整回合（user+Assistant-Final）数 vs `consolidate_every_turns`；不足一批的尾巴要等 `chat_quiet_seconds` 静默封口。|
-| 短会话没进记忆 | 静默是否已满 `chat_quiet_seconds` | 不足一批的尾巴需静默封口；确认 `chat_quiet_seconds`（默认 3600）与 `idle_consolidate_seconds`，或会话结束时是否触发 `on_session_end`。|
+| 短会话没进记忆 | 静默是否已满 `chat_quiet_seconds` | 不足一批的尾巴需静默封口；确认 `chat_quiet_seconds`（默认 3600）与 `idle_consolidate_seconds`，或会话结束时是否触发 `on_session_finalize`。|
 | 置位了但没抽 | `chat_batch skip sid= reason=empty/no_llm/llm_failed/cooldown`（INFO/WARNING） | 逐条原因：empty=读不到消息；no_llm=宿主 LLM 不可用；llm_failed=抽取返回非法；cooldown=连续失败冷却。|
 | 抽取在读时异常 | `state.db read failed (...)`（WARNING） | state.db 读取异常（如连接/线程/权限问题）。|
 | 跑了哪版/什么配置 | 启动行 `hitmind ready version= ... consolidate_every_turns= ... sync_user_min= ...`（INFO） | 一眼确认版本与关键配置，排除"跑了旧代码"。|

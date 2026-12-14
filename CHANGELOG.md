@@ -2,6 +2,11 @@
 
 本文件记录 HitMind 的版本变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。条目按版本倒序排列，每类变更按 Added / Changed / Deprecated / Removed / Fixed / Security 归类。
 
+## [Unreleased]
+
+### Fixed
+- **Hermes 适配层把 `on_session_end` 钩子当成会话边界 → 每轮结束都 flush，静默封口永不生效**：Hermes 的 `on_session_end` 插件钩子其实是**每轮结束**就触发的（turn_finalizer），适配器原样把它接到 `flush_session()`，导致每轮对话结束都立即 seal + 排空（`chat_batch committed` 总在 Turn ended 后数秒内出现，`sealed` 恒 0），`chat_quiet_seconds=3600` 的 60 分钟静默封口永远轮不到。修：`on_session_end` 钩子的注册改到真正的会话边界钩子 **`on_session_finalize`**（/new、/reset、压缩、进程退出时触发），新增 `HitMindMemoryProvider.on_session_finalize()` 做 `flush_session()`；`on_session_end`（MemoryProvider ABC 方法）保持原语义不动。
+
 ## [0.3.0] - 2026-12-14
 
 0.3.0 是一次捕获与抽取模型的重构：chat 批次改为「游标 + 静默封口 + 回合边界」，轮次以 **user + Assistant-Final** 确定性计数（不再按 user 消息或 2× 触发线）；Episode 改为「每 session 多行」并新增**规范化原始消息快照 `message`**（chat/work 都存，工具输出仅截断、其余完整）；记忆抽取改为按 `sync_roles`（4 档）/长度门槛**选择性喂给 LLM**、且所有抽取提示要求三条记忆质量硬性标准；同时调整默认值并默认所有平台走 chat。
