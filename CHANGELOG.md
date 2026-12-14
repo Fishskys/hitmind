@@ -2,7 +2,12 @@
 
 本文件记录 HitMind 的版本变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。条目按版本倒序排列，每类变更按 Added / Changed / Deprecated / Removed / Fixed / Security 归类。
 
-## [Unreleased]
+## [0.3.0] - 2026-12-14
+
+0.3.0 是一次捕获与抽取模型的重构：chat 批次改为「游标 + 静默封口 + 回合边界」，轮次以 **user + Assistant-Final** 确定性计数（不再按 user 消息或 2× 触发线）；Episode 改为「每 session 多行」并新增**规范化原始消息快照 `message`**（chat/work 都存，工具输出仅截断、其余完整）；记忆抽取改为按 `sync_roles`（4 档）/长度门槛**选择性喂给 LLM**、且所有抽取提示要求三条记忆质量硬性标准；同时调整默认值并默认所有平台走 chat。
+
+### Added
+- **`episodes.message` 规范化原始消息快照 + `core/canonical.py`**：每条 episode（chat 每批一行、work 每次压缩一行）保存规范化原始消息 JSON——保留 user 消息、assistant 最终回复、有价值的工具调用与结果、消息顺序/时间/原始 id；丢弃系统提示词、内部运行元数据、超大/二进制工具输出（**唯一尺寸限制**：单条工具结果截断到 2000 字，user/assistant/tool_call args 均完整保存）。`canonical_entries()` 返回条目列表（供抽取输入过滤复用），`canonicalize()` 返回其 JSON。
 
 ### Changed
 - **`sync_roles` 扩展为 4 档、且只作用于「抽取对象」不影响 `message` / 轮次**：`sync_roles` 现支持 `user` / `user,assistant` / `user,assistant,tool_call` / `user,assistant,tool_call,tool_result`（`tool_result` 为规范条目 role `tool` 的别名）——它只决定**喂给抽取 LLM 的角色范围**；Episode 保存的 `message` 永远是完整规范化快照（不受影响），轮次计数仍由 user+Assistant-Final 驱动（不受影响）。`sync_user_min`/`sync_assistant_min` 也从「捕获门」改为「抽取门槛」：不再决定是否触发批次，只在把条目喂给 LLM 前过滤过短条目。实现：`settings_spec` 将三者升为 engine_arg（`sync_roles` 4 选项）；`Engine` 新增 `sync_roles/sync_user_min/sync_assistant_min` 并新增 `_extraction_input()` 对 `canonical_entries()` 结果做角色/长度过滤（`message` 仍用 `canonicalize()` 全量）；`process_chat_batch` 先算 `entries`（存 message + 作抽取来源），抽取输入为空时以 0 条消费该批（推进游标、不死循环）。`capture_policy.parse_roles` 支持四种 role 及 `tool_result→tool` 别名。
@@ -100,7 +105,8 @@ DSH（DeepSeek Harness）原生插件首次发布（npm），并把配置与工�
 - 接口与配置：Hermes 原生绑定 + MCP（stdio）；桌面配置页全量参数化；JSON 记忆导出 / 导入。
 - 工程保障：外部调用（LLM / embedding / rerank）超时与连续失败熔断、自动降级；提交前敏感信息检查（pre-commit）。
 
-[Unreleased]: https://github.com/Fishskys/hitmind/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/Fishskys/hitmind/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Fishskys/hitmind/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Fishskys/hitmind/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Fishskys/hitmind/compare/v0.1.3...v0.2.0
 [0.1.2]: https://github.com/Fishskys/hitmind/compare/v0.1.1...v0.1.2
