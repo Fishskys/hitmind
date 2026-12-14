@@ -46,44 +46,35 @@ def _bounded(fn, timeout: float):
     return box.get("res"), box.get("exc")
 
 _SYS = (
-    "你是长期记忆的离线聚合助手。下面给出同一个候选簇里的若干条记忆（按时间先后编号 [0]、[1]…）。"
-    "请判断它们是否在讲**同一件事**，并**仔细检查彼此是否矛盾或前后更新**（同一事实/参数/偏好被后来的记忆推翻或修改）。"
-    "只输出一个 JSON 对象，不要任何多余文字：\n"
-    '{"same_matter": true/false, '
-    '"topic": "若同一件事，给一句简短中文主题（含主体+对象，<=30字），否则空串", '
-    '"corrections": [{"index": 更正（较新）那条的序号, "corrects": 被它更正的旧条序号, "note": "更正内容简述"}]}'
+    "你是长期记忆聚类审核器。给定同一候选簇按时间排序的记忆（[0]、[1]…）：\n"
+    "1. 判断它们是否围绕**同一具体事物/项目/偏好/事件**（仅大类领域相近不算同一件事）。\n"
+    "2. 若为同一件事，检查较新条目是否**推翻、修改或更新**了较旧条目的事实/参数/状态（仅补充平行细节不算更正）。\n"
+    '输出 JSON：{"same_matter":true/false,"topic":"同一件事时填<=30字中文主题（含主体+对象），否则空串","corrections":[{"index":较新序号,"corrects":被更正的旧序号,"note":"变更点简述"}]}'
 )
 
 _SEG_SYS = (
-    "你是长期记忆的整理器。输入是 Hermes 的一份【压缩摘要】（累积式，覆盖到目前为止的会话）。"
-    "你的任务：从中提取【值得长期记住】的记忆点（事实/偏好/事件/做法），宁缺毋滥，可为 0 条。"
-    "kind 只能是 persona/fact/event/procedure。不要把临时噪声、工具输出、口头禅当记忆。"
-    "只输出 JSON：\n"
-    '{"memories":[{"kind":"fact","content":"...","title":"可选短标题"}]}'
+    "你是长期记忆提取器。从下方【累积会话摘要】中提取值得跨会话保留的记忆点（可为空）。\n"
+    '输出 JSON：{"memories":[{"kind":"persona|fact|event|procedure","title":"可选短标题","content":"..."}]}'
 )
 
 _DELTA_SYS = (
-    "你是长期记忆的整理器。下面是同一会话的【上一版压缩摘要】与【最新压缩摘要】（后者由前者更新而来）。"
-    "请只提取【此次相比上一版新增或发生变化】且值得长期记住的信息（事实/偏好/事件/做法）；"
-    "上一版已有的信息不要重复提取；没有值得记的就返回空数组。宁缺毋滥。"
-    "kind 只能是 persona/fact/event/procedure。只输出 JSON：\n"
-    '{"memories":[{"kind":"fact","content":"...","title":"可选短标题"}]}'
+    "你是长期记忆增量提取器。对比【上一版摘要】与【最新摘要】，仅提取**新增**或**状态/结论发生变化**的长期记忆点；"
+    "上一版已涵盖或仅换说法的内容一律忽略（可为空）。\n"
+    '输出 JSON：{"memories":[{"kind":"persona|fact|event|procedure","title":"可选短标题","content":"..."}]}'
 )
 
 _MSG_SYS = (
-    "你是长期记忆的整理器。下面是一段真实对话（user/assistant 交替，可能含工具调用）。"
-    "请从中提取【值得长期记住】的记忆点（可复用的事实/偏好/事件/做法），宁缺毋滥，可为 0 条。"
-    "kind 只能是 persona/fact/event/procedure。不要把临时噪声、工具输出、口头禅当记忆。"
-    "只输出 JSON：\n"
-    '{"memories":[{"kind":"fact","content":"...","title":"可选短标题"}]}'
+    "你是长期记忆提取器。从下方真实对话中提取值得跨会话保留的记忆点（可为空）。"
+    "重点捕获用户明确陈述的偏好、决策、环境配置与项目事实；忽略寒暄、一次性调试过程及助手的通用知识科普。\n"
+    '输出 JSON：{"memories":[{"kind":"persona|fact|event|procedure","title":"可选短标题","content":"..."}]}'
 )
 
 _REVIEW_SYS = (
-    "你是长期记忆的复核助手。下面给出【旧记忆】与【新候选】，请判断二者是否在讲**同一件事**。"
-    "如果讲同一件事：再判断新候选是**对旧记忆的更新/更正**（应生成新版本取代旧记忆），"
-    "还是仅**重复/佐证**旧记忆（无需新版本）。"
-    "只输出一个 JSON 对象，不要多余文字：\n"
-    '{"same": true/false, "update": true/false}'
+    "你是长期记忆去重复核器。对比【旧记忆】与【新候选】：\n"
+    "- same：二者是否描述同一具体事实、偏好、事件或流程。\n"
+    "- update：仅当 same=true 时有效。若新候选包含**状态变更、参数更正或旧记忆缺失的关键新细节**（应以新版取代旧版），填 true；"
+    "若语义等价、仅换说法或旧记忆已完整涵盖，填 false。\n"
+    '输出 JSON：{"same":true/false,"update":true/false}'
 )
 
 
@@ -100,25 +91,22 @@ class HostClusterLLM:
     def _sys(self, base: str) -> str:
         """Append the shared memory-extraction requirements to an extraction prompt.
 
-        Always appends the three quality bars every new memory must meet (durable /
-        self-contained / non-redundant), and — only when ``memory_max_chars > 0`` — the
-        configurable per-memory length instruction.
+        Always appends the shared suffix (kind taxonomy / admission bar / atomicity &
+        self-contained rules), and — only when ``memory_max_chars > 0`` — the
+        configurable per-memory length instruction (otherwise a short expression hint).
         """
-        parts = [
-            base,
-            "\n每条新增记忆都必须同时满足以下三点，不满足就不要输出：\n"
-            "1. 在未来仍然有用（值得长期保留，而非一次性的临时信息）；\n"
-            "2. 脱离当前对话依然能够理解（自包含，不依赖对话上下文或模糊指代）；\n"
-            "3. 提供了已有记忆库中没有的信息（不要重复已有记忆已知的内容）。",
-        ]
-        n = int(getattr(self, "memory_max_chars", 0) or 0)
-        if n > 0:
-            parts.append(
-                f"\n单条记忆 content 不超过 {n} 个字符；请尽量按照语义单元拆分（一条记忆讲一件事），"
-                f"每条记忆尽可能自包含（独立可读、不依赖其它条的上下文），"
-                f"不要为凑长度而压缩或省略（超过硬上限的部分仍会被截断）。"
-            )
-        return "".join(parts)
+        suffix = (
+            "\n约束：\n"
+            "- 分类（kind）：persona（身份/长期偏好/习惯）、fact（客观事实/环境配置/项目状态）、"
+            "event（已发生或已排期的关键节点）、procedure（可复用的操作流程/规范）。\n"
+            "- 准入：仅提取未来跨会话仍有用的信息；剔除临时报错细节、工具原始输出及无长期价值的问答。\n"
+            "- 原子化与自包含：单条只讲一件事，合并同义表述避免重复；将“我/它/该项目”还原为具体名称，确保脱离对话独立可读。"
+        )
+        if self.memory_max_chars > 0:
+            suffix += f"\n- 长度：单条 content 不超过 {self.memory_max_chars} 个字符（直接写清事实与关键参数，勿为凑字数压缩省略）。"
+        else:
+            suffix += "\n- 表达：直接写清事实与关键参数，勿无故压缩省略。"
+        return base + suffix
 
     def _structured(self, instructions: str, user_text: str) -> dict | None:
         # Host structured completion (JSON mode); task-routed, else main model.

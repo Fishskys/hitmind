@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **提示词精简重写（记忆抽取 / 聚类定稿 / 复核）**：`adapters/hermes/llm.py` 的五个常量（`_SYS`/`_SEG_SYS`/`_DELTA_SYS`/`_MSG_SYS`/`_REVIEW_SYS`）改为更短、更明确的指令版（同义合并、只提新增或状态变化、按"同一具体事物"判 same_matter 等），JSON 输出结构与接口签名不变；`HostClusterLLM._sys()` 的共用后缀改为「约束」块（kind 分类定义 / 准入 / 原子化与自包含），`memory_max_chars>0` 时追加长度句、否则用短表达句。
+
 ### Fixed
 - **Hermes 适配层把 `on_session_end` 钩子当成会话边界 → 每轮结束都 flush，静默封口永不生效**：Hermes 的 `on_session_end` 插件钩子其实是**每轮结束**就触发的（turn_finalizer），适配器原样把它接到 `flush_session()`，导致每轮对话结束都立即 seal + 排空（`chat_batch committed` 总在 Turn ended 后数秒内出现，`sealed` 恒 0），`chat_quiet_seconds=3600` 的 60 分钟静默封口永远轮不到。修：`on_session_end` 钩子的注册改到真正的会话边界钩子 **`on_session_finalize`**（/new、/reset、压缩、进程退出时触发），新增 `HitMindMemoryProvider.on_session_finalize()` 做 `flush_session()`；`on_session_end`（MemoryProvider ABC 方法）保持原语义不动。
 
