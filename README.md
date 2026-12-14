@@ -29,7 +29,7 @@ HitMind 的记忆分两层：**L1 episode** 承接上下文，**L2 memory** 是�
 原文/转录   宿主 state.db（messages）—— AGENT对话原文
               │  work：压缩时只读取"累积压缩摘要"；chat：按游标读取"未处理轮次"
               ▼
-L1 episode  一个 session 一条；work 存压缩摘要，chat 存窗口批次(range)
+L1 episode  每 session 多行（每批/每次压缩一行）；work 存压缩摘要+规范化消息，chat 存窗口批次(range)+规范化消息
               │  抽取记忆
               ▼
 L2 memory   persona / fact / event / procedure，episode_id 指回 L1
@@ -38,7 +38,7 @@ L2 memory   persona / fact / event / procedure，episode_id 指回 L1
 两条捕获路径，都在**闲时**才调 LLM：
 
 - **work 模式（压缩驱动）**：宿主压缩时，把累积压缩摘要存为 episode，LLM 比较「这次 vs 上次」只抽增量记忆（摘要累积有损，避免整体重抽重复）。
-- **chat 模式（游标批次）**：热路径只记活动、打「待处理」标记；闲时按游标取未处理轮次，一次 LLM 抽取后**成功才推进游标**，失败保留游标与消息重试（绝不丢消息）。
+- **chat 模式（游标 + 静默封口）**：热路径（`sync_turn`）只刷 `last_activity`、重开尾巴，不置 pending 标记；满 `consolidate_every_turns` 个完整回合（user + Assistant-Final）即一批，不足一批的尾巴静默满 `chat_quiet_seconds` 后封口；闲时按游标逐批抽取，**成功才推进游标**，失败保留游标与消息重试（绝不丢消息）。
 
 这样 L1 提供「当时在聊什么」的上下文锚点，L2 提供可独立检索/向量化的记忆单元，兼顾上下文完整与检索精度，且写路径始终零 LLM。详见 [08 · 分层记忆](docs/architecture/08-layered-capture.md)。
 
@@ -161,7 +161,7 @@ hitmind-mcp --selftest                    # 不接客户端，跑一轮写入+�
 
 **可选环境变量（建议配置）：**
 
-- Embedding：`HITMIND_EMBED_BASE_URL`、`HITMIND_EMBED_MODEL`（默认 `embeddinggemma-2`）、`HITMIND_EMBED_API_KEY`
+- Embedding：`HITMIND_EMBED_BASE_URL`、`HITMIND_EMBED_MODEL`（默认空，留空退化纯 BM25）、`HITMIND_EMBED_API_KEY`
 - Rerank：`HITMIND_RERANK_BASE_URL`、`HITMIND_RERANK_MODEL`、`HITMIND_RERANK_API_KEY`
 
 ### 客户端配置片段
@@ -194,13 +194,13 @@ hitmind-mcp --selftest                    # 不接客户端，跑一轮写入+�
 | 记忆抽取 | `memory_max_chars` | 1024 | 单条记忆正文长度上限（动态写入提示词，超出提示拆分）|
 | 记忆抽取 | `time_normalize` | true | 写入时相对日期归一（相对→绝对）|
 | 召回 | `recall_top_k` / `dense_floor` | 5 / 0.5 | 返回条数 / dense 余弦门槛 |
-| 召回 | `rerank_enabled` / `rerank_model` / `rerank_pool` | true / mmarco-mMiniLMv2 / 30 | 二级 cross-encoder 重排（开关/模型/候选池）|
+| 召回 | `rerank_enabled` / `rerank_model` / `rerank_pool` | true / （空） / 15 | 二级 cross-encoder 重排（开关/模型/候选池）|
 | 召回 | `rel_weight` / `importance_weight` | 0.8 / 0.1 | 最终分权重（余下给新鲜度）|
 | 重要性 | `importance_{persona,fact,event,procedure}` | 1.0 | 各 kind 写入时的默认重要性 |
 | Topic 聚类 | `cluster_cos_floor` / `topic_min_cluster` | 0.78 / 2 | 预聚类相似度门槛 / 每簇够格线 |
 | Topic 聚类 | `cluster_min_size` / `topic_max_members` | 10 / 10 | 全局积压门槛 / 单簇上限 |
 | 生命周期 | `version_keep` / `episode_ttl_days` | 5 / 90 | 版本保留份数 / episode TTL |
-| 生命周期 | `idle_consolidate_seconds` | 300 | 闲时整理轮询间隔（0=关闭）|
+| 生命周期 | `idle_consolidate_seconds` | 300 | 会话空闲满此秒数才抽取（0=关闭）；轮询间隔见 `idle_poll_seconds`（默认 60）|
 
 完整清单见 [`hitmind/config_schema.py`](hitmind/config_schema.py) 与 [06 · 工程骨架](docs/architecture/06-engineering.md)。
 

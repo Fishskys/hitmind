@@ -28,7 +28,7 @@ query ─► [服务端前缀包装] ─┬─► Dense（embedding → 余弦�
 在 `top_k` 截断前，用本地 cross-encoder 对短名单重排：
 
 - **接口**：本地 `/rerank`（与 embedding 同 base_url，路由在服务根，非 `/v1` 下）。请求 `{model, query, documents, top_n?}`，返回 `results:[{index, relevance_score|score}]`（**原始 logits，可负、无界，仅用于排序，不设阈值**）。
-- **候选池**：取一阶段前 `rerank_pool`（默认 30）条交 rerank，重排后再取 `top_k`。
+- **候选池**：取一阶段前 `rerank_pool`（默认 15）条交 rerank，重排后再取 `top_k`。
 - **fail-open**：无 reranker / 关闭 / 端点失败或返回空 → 保持一阶段顺序，recall 绝不因重排失败。
 - **开关**：`rerank_enabled`（默认开）、`rerank_model`、`rerank_pool`（配置面，见 [06](06-engineering.md)）。
 

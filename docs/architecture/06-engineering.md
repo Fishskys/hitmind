@@ -72,14 +72,15 @@ Core 是嵌入式 Python 库，可被宿主进程直接 import。按宿主能力
 |---|---|---|---|
 | 召回 | `recall_top_k` | 5 | 每轮注入/查询返回的最大命中条数 |
 | 召回 | `dense_floor` | 0.5 | dense 检索余弦门槛（绝对余弦，非相对分） |
-| 召回 | `rerank_enabled` / `rerank_model` / `rerank_pool` | true / 本地 cross-encoder / 30 | 二级精排（开关/模型/候选池） |
+| 召回 | `rerank_enabled` / `rerank_model` / `rerank_pool` | true / （空） / 15 | 二级精排（开关/模型/候选池） |
 | 召回 | `topic_expand_hits` / `topic_expand_cap` | 3 / 3 | 同主题扩展：前 N 条命中的 topic / 每主题总量封顶 |
 | 召回 | `rel_weight` / `importance_weight` | 0.8 / 0.1 | 最终分权重（余下给新鲜度）|
-| 捕获 | `sync_roles` | user | 自动捕获角色（`user` / `user,assistant`）|
-| 捕获 | `sync_user_min` / `sync_assistant_min` | 0 / 10 | 消息最小长度（字符），短于此不捕获；**user 默认 0=不限**，仅空消息被过滤 |
-| 抽取批次 | `consolidate_every_turns` | 10 | chat **单批回合数**：每个固定批次包含的真实 user 回合上限，满此数切一批=一次 LLM；不足一批的尾巴靠静默封口 |
+| 抽取角色 | `sync_roles`（自动捕获角色）| user,assistant | 决定**喂给抽取的角色范围**（user 恒含，逐级可选 assistant / tool_call / tool_result，共 4 档）；**不影响 Episode.message 与轮次计数** |
+| 抽取门槛 | `sync_user_min` / `sync_assistant_min` | 0 / 0 | **抽取前**剔除过短条目的长度门槛（字符）；只影响喂给 LLM 的输入，不影响捕获 / 消息快照 / 轮次 |
+| 抽取批次 | `consolidate_every_turns` | 10 | chat **单批回合数**：每个固定批次包含的完整回合（**user 消息 + Assistant-Final 记为一轮**）上限，满此数切一批=一次 LLM；不足一批的尾巴靠静默封口 |
 | 抽取批次 | `chat_quiet_seconds` | 3600 | **静默封口**：会话静默满此秒数后，把不足一批的尾巴封口成一批待抽取（短会话也能进记忆）；0=关闭 |
 | 抽取批次 | `idle_consolidate_seconds` | 300 | 会话空闲满多久后由后台 runner 开始抽取（0=关闭）|
+| 平台模式 | `work_platforms` | （空=全 chat）| 逗号分隔；列出的平台按 work（压缩驱动），其余按 chat；默认空 = 所有平台都走 chat |
 | 记忆抽取 | `memory_max_chars` | 1024 | 单条记忆最大字符数（动态写入提示词，超出提示拆分）|
 | 记忆抽取 | `time_normalize` | true | 写入时相对日期归一开关 |
 
@@ -127,12 +128,12 @@ Core 是嵌入式 Python 库，可被宿主进程直接 import。按宿主能力
 
 | 症状 | 先看这行日志 | 说明 |
 |---|---|---|
-| 消息根本没被捕获 | `sync_turn skip capture sid= role=user len= user_min=`（DEBUG） | 被 capture_policy 挡掉（多为字数门槛）。改 `sync_user_min`（默认 0=不限）。|
-| 没到触发线 | `note_activity sid= cursor= unprocessed= threshold= pending=`（DEBUG，旧版）/ `chat_batch pass ... deferred= batches=`（INFO） | 看未处理真实 user 回合数 vs `consolidate_every_turns`；不足一批的尾巴要等 `chat_quiet_seconds` 静默封口。|
+| 消息根本没被捕获 | `sync_turn skip capture sid= role=user len= user_min=`（DEBUG） | 捕获门只挡「非真实 user 回合 / 机器信封 / `skip_contexts`」；长度门槛已移到抽取层、不再拦截捕获。|
+| 没到触发线 | `note_activity sid= cursor= unprocessed= threshold= pending=`（DEBUG，旧版）/ `chat_batch pass ... deferred= batches=`（INFO） | 看未处理完整回合（user+Assistant-Final）数 vs `consolidate_every_turns`；不足一批的尾巴要等 `chat_quiet_seconds` 静默封口。|
 | 短会话没进记忆 | 静默是否已满 `chat_quiet_seconds` | 不足一批的尾巴需静默封口；确认 `chat_quiet_seconds`（默认 3600）与 `idle_consolidate_seconds`，或会话结束时是否触发 `on_session_end`。|
 | 置位了但没抽 | `chat_batch skip sid= reason=empty/no_llm/llm_failed/cooldown`（INFO/WARNING） | 逐条原因：empty=读不到消息；no_llm=宿主 LLM 不可用；llm_failed=抽取返回非法；cooldown=连续失败冷却。|
 | 抽取在读时异常 | `state.db read failed (...)`（WARNING） | state.db 读取异常（如连接/线程/权限问题）。|
 | 跑了哪版/什么配置 | 启动行 `hitmind ready version= ... consolidate_every_turns= ... sync_user_min= ...`（INFO） | 一眼确认版本与关键配置，排除"跑了旧代码"。|
 
-后台 idle runner 每轮若有待处理会话，会打一行 `chat_batch pass sessions= committed= deferred= failed= cooling=`（INFO）；`deferred` 表示会话仍活跃（未空闲满 `idle_consolidate_seconds`，默认 300s）而顺延到下一空闲窗口。
+后台 idle runner 每轮若有待处理会话，会打一行 `chat_batch pass sessions= batches= sealed= deferred= failed= cooling=`（INFO）；`deferred` 表示会话仍活跃（未空闲满 `idle_consolidate_seconds`，默认 300s）而顺延到下一空闲窗口。
 

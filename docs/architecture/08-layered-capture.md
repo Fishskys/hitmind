@@ -33,11 +33,11 @@ L2 memory     最终记忆（kind ∈ persona/fact/event/procedure），episode_
 sync_turn（热路径，零 LLM）：note_activity(session)
    → 仅刷 last_activity + 重开尾巴(committed=0)；不置任何 pending 标志
 后台派生（按 cursor 实时计算，无需每轮记账）：
-   · 满批：未处理真实 user 回合 >= consolidate_every_turns → 一个固定批次（随时可抽）
+   · 满批：未处理完整回合（user 消息 + Assistant-Final 记为一轮）>= consolidate_every_turns → 一个固定批次（随时可抽）
    · 尾巴：不足一批 → 仅当“已封口”才可抽（封口条件见下）
 闲时后台线程醒来 → process_pending（仅 when now-last_activity >= idle_consolidate_seconds）：
    · 若未封口且未处理 < 一批 且 静默 >= chat_quiet_seconds → 封口(committed=1)
-   · 逐批排空：process_chat_batch 取“从 cursor 起、回合边界 ≤N 个 user 回合”的窗口 → 一次 LLM
+   · 逐批排空：process_chat_batch 取“从 cursor 起、以 Assistant-Final 收尾的 ≤N 个完整回合”的窗口 → 一次 LLM
        成功（含 0 条）→ add_episode(window) + remember×k → 推进 cursor；排空且尾巴已消费则清封口
        失败/无LLM     → 保留 cursor，fails+1（冷却后重试）
 on_session_end → flush_session：立即封口 + 就地排空（不留尾巴）
@@ -116,4 +116,4 @@ Topic 聚类定稿的拉取式双阈值逻辑见 [05 #3](05-topic-clustering.md)
 
 ## 8. 相关参数
 
-`idle_consolidate_seconds`（默认 300，0 关闭闲时整理）、`idle_poll_seconds`（默认 60）、`chat_quiet_seconds`（默认 3600，静默封口：会话静默满此值后把不足一批的尾巴封口抽取，0=关闭）、`consolidate_every_turns`（默认 10；chat **单批回合数**——每个固定批次包含的真实 user 回合数上限，满此数切一批=一次 LLM，不足一批的尾巴靠 `chat_quiet_seconds` 封口；回合数经 `sync_roles`/`sync_user_min` 过滤，user 默认门槛 0=不限）、`cluster_min_size`（默认 10，全局 backlog 门槛）、`topic_min_cluster`（默认 2，每簇够格线）、`episode_ttl_days`（默认 90）。详见 [06 #4](06-engineering.md)。
+`idle_consolidate_seconds`（默认 300，0 关闭闲时整理）、`idle_poll_seconds`（默认 60）、`chat_quiet_seconds`（默认 3600，静默封口：会话静默满此值后把不足一批的尾巴封口抽取，0=关闭）、`consolidate_every_turns`（默认 10；chat **单批回合数**——每个固定批次包含的完整回合（user 消息 + Assistant-Final 记为一轮）数上限，满此数切一批=一次 LLM，不足一批的尾巴靠 `chat_quiet_seconds` 封口；`sync_roles`/`sync_user_min` 只过滤喂给抽取的输入，不影响回合计数）、`cluster_min_size`（默认 10，全局 backlog 门槛）、`topic_min_cluster`（默认 2，每簇够格线）、`episode_ttl_days`（默认 90）。详见 [06 #4](06-engineering.md)。
